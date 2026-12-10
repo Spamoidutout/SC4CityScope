@@ -1,0 +1,27 @@
+# Builds CityScope.dll on GitHub's own servers, packs the release ZIP and, on a version tag (v1.2.3), attests the ZIP
+# and the DLL (provenance: this repository, this commit, this workflow), then creates a draft release.
+# Reusable workflow by memo33: https://github.com/memo33/sc4-dll-actions (pinned to a commit of its v1 branch).
+name: CI/CD
+on:
+  push:
+  pull_request:
+jobs:
+  build:
+    uses: memo33/sc4-dll-actions/.github/workflows/attested-build.yaml@a2b19afc2acfaf78bc23191c019955022725e514
+    with:
+      build-os: ubuntu-26.04
+      build-script: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q clang-20 lld-20 llvm-20
+        LLVM=20 ./build.sh
+        mkdir build-output
+        cp -p build/CityScope.dll dist/CityScope.ini dist/README.txt dist/CityScope.dat build-output
+      build-output: build-output
+      artifact-name: CityScope-${{ github.ref_type == 'tag' && github.ref_name || github.sha }}.zip
+      attestation-subject-path: CityScope.dll
+      prerelease: ${{ contains(github.ref_name, '-') }}
+    permissions:
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+      contents: write

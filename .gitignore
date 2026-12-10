@@ -1,0 +1,11 @@
+build/
+__pycache__/
+# never in this repository: the game's executable (copyrighted) and pictures taken from the game
+exe/
+*.exe
+ui/maxis_*.png
+ui/menu_source/maxis_*.png
+ui/loading_background.png
+# made by build.sh
+src/default_ini.h
+src/viewer_html.h

@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CityScope</title>
+<style>
+:root {
+  --bg: #11161b;
+  --panel: rgba(18, 24, 30, 0.88);
+  --line: rgba(255, 255, 255, 0.12);
+  --text: #e8edf2;
+  --muted: #9aa7b4;
+  --accent: #f2b33d;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--text);
+  font: 14px/1.4 "Segoe UI", system-ui, -apple-system, sans-serif; }
+#map { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+#map.dragging { cursor: grabbing; }
+#panel { position: fixed; left: 16px; top: 16px; max-width: calc(100vw - 32px); background: var(--panel);
+  border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; backdrop-filter: blur(6px); }
+#panel h1 { margin: 0 0 2px; font-size: 17px; font-weight: 650; letter-spacing: 0.01em; }
+#info { color: var(--muted); font-size: 13px; }
+#status { margin-top: 6px; font-size: 13px; color: var(--accent); }
+#status:empty { display: none; }
+.row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; align-items: center; }
+button { font: inherit; font-size: 13px; color: var(--text); background: rgba(255, 255, 255, 0.07); border: 1px solid var(--line);
+  border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+button:hover { background: rgba(255, 255, 255, 0.14); }
+button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+#scale { color: var(--muted); font-size: 12px; min-width: 52px; text-align: right; font-variant-numeric: tabular-nums; }
+#tip { position: fixed; pointer-events: none; background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+  padding: 4px 8px; font-size: 12px; display: none; white-space: nowrap; }
+#help { position: fixed; right: 16px; bottom: 12px; color: var(--muted); font-size: 12px; text-align: right; pointer-events: none; }
+#empty { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; padding: 16px; text-align: center; color: var(--muted);
+  pointer-events: none; z-index: 1; }
+#panel { z-index: 2; }
+.pick { color: var(--muted); font-size: 12px; margin-right: 2px; }
+.pick + button { margin-left: 0; }
+button.choice { min-width: 28px; padding: 4px 6px; }
+button:disabled { opacity: 0.35; cursor: default; }
+button:disabled:hover { background: rgba(255, 255, 255, 0.07); }
+[hidden] { display: none !important; }
+@media (max-width: 600px) { #help { display: none; } }
+</style>
+</head>
+<body>
+<canvas id="map"></canvas>
+<div id="panel">
+  <h1 id="title">CityScope</h1>
+  <div id="info"></div>
+  <div id="status"></div>
+  <div class="row" id="choose" hidden>
+    <span class="pick">Zoom</span><span id="zooms"></span>
+    <span class="pick" id="rotationsLabel">Rotation</span><span id="rotations"></span>
+  </div>
+  <div class="row">
+    <button id="fit" type="button">Fit</button>
+    <button id="one" type="button">Actual size</button>
+    <button id="names" type="button" aria-pressed="false">Names</button>
+    <button id="outline" type="button" aria-pressed="false">Outlines: hover</button>
+    <span id="scale"></span>
+  </div>
+</div>
+<div id="tip"></div>
+<div id="help">Wheel: zoom · Drag: move · Double-click: zoom in · 0: fit</div>
+<div id="empty"></div>
+<script>
+(function () {
+  "use strict";
+  // Two uses: the viewer of a region (maps.js lists its maps, one per zoom and view rotation, in sub-folders: the zoom and
+  // the rotation are chosen here) or the viewer of one map (manifest.js and tiles.js next to it: the map of a city).
+  var canvas = document.getElementById("map"), ctx = canvas.getContext("2d"), tip = document.getElementById("tip");
+  var empty = document.getElementById("empty");
+  function showEmpty(text) { empty.textContent = text; empty.style.display = "flex"; }
+  function hideEmpty() { empty.style.display = "none"; }
+  function loadScript(src, done) {
+    var el = document.createElement("script");
+    el.src = src;
+    el.onload = function () { el.remove(); done(true); };
+    el.onerror = function () { el.remove(); done(false); };
+    document.head.appendChild(el);
+  }
+
+  // ---- the map shown -------------------------------------------------------------------------
+  var data = null, base = "", A = [1, 0], B = [0, 1], edge = 1, T = 512, bg = "#11161b", ext = "jpg";
+  var levels = [], top = 0, L0 = null, bounds = null, cities = [], ok = false;
+  var regionMaps = null, current = null, loading = 0;
+  function P(X, Z) { return [X * A[0] + Z * B[0], X * A[1] + Z * B[1]]; }  // map pixels (altitude 0)
+
+  // returns false (message shown) when the map has no picture yet
+  function useMap(d, tiles, folder) {
+    data = d; base = folder; ok = false; cache.clear(); hovered = null; tip.style.display = "none";
+    if (!data) { showEmpty("manifest.js not found. Open viewer.html from the folder made by CityScope."); requestDraw(); return false; }
+    var rotationText = data.rotation && (data.rotation > 1 || data.rotations > 1) ? "view rotation " + data.rotation : "";
+    var region = regionMaps ? (regionMaps.region || data.region) : data.region;
+    document.getElementById("title").textContent = (region || "CityScope") + (rotationText && !regionMaps ? " - " + rotationText : "");
+    document.title = regionMaps ? "CityScope - " + (region || "") + " - zoom " + data.zoom + (data.rotation ? ", rotation " + data.rotation : "")
+      : (rotationText ? "CityScope - zoom " + data.zoom + ", " + rotationText : "CityScope");
+    if (!tiles) {
+      showEmpty(data.finished ?
+        "The map is being assembled. Reload this page when the log says \"Map done\". If the game was closed before, " +
+        "type the cheat code \"CityScope map\" again." :
+        "The traversal of the cities is running (or was interrupted). Reload this page when it is over.");
+      document.getElementById("info").textContent = "";
+      requestDraw();
+      return false;
+    }
+    if (!tiles.levels || tiles.levels.length === 0 || tiles.levels[0].length === 0) { showEmpty("No picture in this map."); requestDraw(); return false; }
+    hideEmpty();
+    // ---- projection (camera model of the game) -----------------------------------------
+    var deg = Math.PI / 180, yaw = data.yawCentideg / 100 * deg, pitch = data.pitchCentideg / 100 * deg;
+    edge = data.tilePixels / (Math.abs(Math.cos(yaw)) + Math.abs(Math.sin(yaw)));  // every view rotation
+    A = [edge * Math.cos(yaw), edge * Math.sin(yaw) * Math.sin(pitch)];   // one city tile along region x
+    B = [-edge * Math.sin(yaw), edge * Math.cos(yaw) * Math.sin(pitch)];  // one city tile along region z
+
+    T = tiles.tileSize; bg = tiles.background || "#11161b"; ext = tiles.format || "jpg";
+    levels = tiles.levels.map(function (flat, k) {
+      var set = new Set(), x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (var i = 0; i < flat.length; i += 2) {
+        var x = flat[i], y = flat[i + 1]; set.add(x + "," + y);
+        x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y);
+      }
+      return { k: k, set: set, list: flat, x0: x0, y0: y0, x1: x1, y1: y1, size: T * Math.pow(2, k) };
+    });
+    top = levels.length - 1; L0 = levels[0];
+    bounds = { x0: L0.x0 * T, y0: L0.y0 * T, x1: (L0.x1 + 1) * T, y1: (L0.y1 + 1) * T };
+
+    cities = (data.cities || []).map(function (c) {
+      var n = c.size * 64, X0 = c.x * 64, Z0 = c.z * 64;
+      return { c: c, x0: c.x, z0: c.z, x1: c.x + c.size, z1: c.z + c.size, centre: P(X0 + n / 2, Z0 + n / 2),
+        corners: [P(X0, Z0), P(X0 + n, Z0), P(X0 + n, Z0 + n), P(X0, Z0 + n)] };
+    });
+
+    var exported = cities.length;
+    document.getElementById("info").textContent = "Zoom " + data.zoom + (data.resolution && data.resolution !== 100 ? " at " + data.resolution + " %" : "") +
+      (rotationText ? " · rotation " + data.rotation : "") + " · " + exported + (exported > 1 ? " cities" : " city") +
+      (data.citiesInRegion && data.citiesInRegion !== exported ? " of " + data.citiesInRegion : "") +
+      " · " + Math.round(bounds.x1 - bounds.x0) + " × " + Math.round(bounds.y1 - bounds.y0) + " px";
+    document.getElementById("status").textContent = data.cancelled ? "Traversal interrupted: region incomplete." : "";
+    ok = true;
+    return true;
+  }
+
+  // the point of the ground at the centre of the screen (region units, altitude 0) and the screen size of a city tile
+  function centreOfView() {
+    if (!ok) { return null; }
+    var px = (canvas.clientWidth / 2 - view.x) / view.s, py = (canvas.clientHeight / 2 - view.y) / view.s;
+    var det = A[0] * B[1] - A[1] * B[0];
+    return { X: (px * B[1] - py * B[0]) / det, Z: (A[0] * py - A[1] * px) / det, unit: view.s * edge };
+  }
+  function keepView(c) {
+    view.s = Math.max(0.002, Math.min(8, c.unit / edge));
+    var p = P(c.X, c.Z);
+    view.x = canvas.clientWidth / 2 - p[0] * view.s; view.y = canvas.clientHeight / 2 - p[1] * view.s;
+    requestDraw();
+  }
+
+  // ---- region: choice of the zoom and of the rotation ---------------------------------------
+  function find(z, r) { for (var i = 0; i < regionMaps.maps.length; i++) { var m = regionMaps.maps[i]; if (m.zoom === z && m.rotation === r) { return m; } } return null; }
+  function choose(z, r, keep) {
+    var m = find(z, r) || find(z, 1);
+    if (!m) { for (var i = 0; i < regionMaps.maps.length && !m; i++) { if (regionMaps.maps[i].zoom === z) { m = regionMaps.maps[i]; } } }
+    if (!m) { return; }
+    var token = ++loading, before = keep ? centreOfView() : null;
+    current = m; buttons();
+    window.CITYSCOPE = undefined; window.CITYSCOPE_TILES = undefined;
+    loadScript(m.folder + "/manifest.js", function () {
+      loadScript(m.folder + "/tiles.js", function () {
+        if (token !== loading) { return; }
+        var shown = useMap(window.CITYSCOPE, window.CITYSCOPE_TILES, m.folder + "/");
+        try { history.replaceState(null, "", "#zoom" + m.zoom + "-rot" + m.rotation); } catch (e) { location.hash = "zoom" + m.zoom + "-rot" + m.rotation; }
+        if (shown) { if (before) { keepView(before); } else { fit(); } }
+        buttons();
+      });
+    });
+  }
+  function buttons() {
+    var zooms = document.getElementById("zooms"), rotations = document.getElementById("rotations");
+    zooms.textContent = ""; rotations.textContent = "";
+    var anyRotated = regionMaps.maps.some(function (m) { return m.rotation > 1; });
+    document.getElementById("rotationsLabel").hidden = !anyRotated;
+    for (var z = 1; z <= 5; z++) {
+      var has = regionMaps.maps.some(function (m) { return m.zoom === z; });
+      if (!has) { continue; }
+      var b = document.createElement("button");
+      b.type = "button"; b.className = "choice"; b.textContent = String(z); b.title = "Zoom " + z;
+      b.setAttribute("aria-pressed", String(current && current.zoom === z));
+      b.onclick = (function (zz) { return function () { choose(zz, current ? current.rotation : 1, true); }; })(z);
+      zooms.appendChild(b);
+    }
+    if (anyRotated) {
+      for (var r = 1; r <= 4; r++) {
+        var rb = document.createElement("button");
+        rb.type = "button"; rb.className = "choice"; rb.textContent = String(r); rb.title = "View rotation " + r + (r === 1 ? " (the game's default view)" : "");
+        rb.disabled = !current || !find(current.zoom, r);
+        rb.setAttribute("aria-pressed", String(current && current.rotation === r));
+        rb.onclick = (function (rr) { return function () { choose(current.zoom, rr, true); }; })(r);
+        rotations.appendChild(rb);
+      }
+    }
+  }
+  function fromHash() {
+    var m = /zoom(\d)(?:-rot(\d))?/.exec(location.hash || "");
+    return m ? { z: +m[1], r: m[2] ? +m[2] : 1 } : null;
+  }
+  function startRegion() {
+    document.getElementById("choose").hidden = false;
+    var h = fromHash();
+    if (h && find(h.z, h.r)) { choose(h.z, h.r, false); return; }
+    var z = find(3, 1) ? 3 : 0;  // rotation 1 at zoom 3, else the largest zoom
+    if (!z) { regionMaps.maps.forEach(function (m) { if (m.zoom > z) { z = m.zoom; } }); }
+    choose(z, 1, false);
+  }
+  window.addEventListener("hashchange", function () {
+    if (!regionMaps) { return; }
+    var h = fromHash();
+    if (h && (!current || h.z !== current.zoom || h.r !== current.rotation) && find(h.z, h.r)) { choose(h.z, h.r, true); }
+  });
+
+  // ---- tile images (small LRU cache) -----------------------------------------------------
+  var cache = new Map(), maxCache = 600;
+  function tileImage(k, x, y, load) {
+    var key = k + "/" + x + "_" + y, img = cache.get(key);
+    if (img) { cache.delete(key); cache.set(key, img); return img; }
+    if (!load) { return null; }
+    img = new Image();
+    img.onload = requestDraw;
+    img.onerror = function () { img.failed = true; };
+    img.src = base + "tiles/" + k + "/" + x + "_" + y + "." + ext;
+    cache.set(key, img);
+    if (cache.size > maxCache) { cache.delete(cache.keys().next().value); }
+    return img;
+  }
+  function ready(img) { return img && img.complete && img.naturalWidth > 0; }
+
+  // ---- view --------------------------------------------------------------------------------
+  // outlines: 0 the city under the mouse only, 1 every city, 2 none (not even under the mouse)
+  var view = { s: 1, x: 0, y: 0 }, showNames = false, outlineMode = 0, dpr = 1, hovered = null;
+  var outlineText = ["Outlines: hover", "Outlines: all", "Outlines: off"];
+  try {
+    showNames = localStorage.getItem("cityscope-names") === "1";
+    outlineMode = Math.max(0, Math.min(2, parseInt(localStorage.getItem("cityscope-outline") || "0", 10) || 0));
+  } catch (e) {}
+  var names = document.getElementById("names"), outline = document.getElementById("outline"), scaleText = document.getElementById("scale");
+
+  function resize() {
+    dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(canvas.clientWidth * dpr); canvas.height = Math.round(canvas.clientHeight * dpr);
+    requestDraw();
+  }
+  var pending = false;
+  function requestDraw() { if (!pending) { pending = true; requestAnimationFrame(draw); } }
+
+  function drawLevel(lv, load) {
+    var size = lv.size, s = view.s * dpr, ox = view.x * dpr, oy = view.y * dpr;
+    var gx0 = -ox / s, gy0 = -oy / s, gx1 = (canvas.width - ox) / s, gy1 = (canvas.height - oy) / s;
+    var tx0 = Math.max(lv.x0, Math.floor(gx0 / size)), tx1 = Math.min(lv.x1, Math.floor(gx1 / size));
+    var ty0 = Math.max(lv.y0, Math.floor(gy0 / size)), ty1 = Math.min(lv.y1, Math.floor(gy1 / size));
+    for (var ty = ty0; ty <= ty1; ty++) {
+      for (var tx = tx0; tx <= tx1; tx++) {
+        if (!lv.set.has(tx + "," + ty)) { continue; }
+        var img = tileImage(lv.k, tx, ty, load);
+        if (!ready(img)) { continue; }
+        // integer screen edges: no hairline seams between tiles
+        var sx0 = Math.round(ox + tx * size * s), sx1 = Math.round(ox + (tx + 1) * size * s);
+        var sy0 = Math.round(oy + ty * size * s), sy1 = Math.round(oy + (ty + 1) * size * s);
+        ctx.drawImage(img, sx0, sy0, sx1 - sx0, sy1 - sy0);
+      }
+    }
+  }
+
+  function draw() {
+    pending = false;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    names.setAttribute("aria-pressed", String(showNames));
+    outline.setAttribute("aria-pressed", String(outlineMode !== 0));
+    outline.textContent = outlineText[outlineMode];
+    if (!ok) { scaleText.textContent = ""; return; }
+    var s = view.s * dpr;
+    ctx.imageSmoothingEnabled = s < 1.5;
+    ctx.imageSmoothingQuality = "high";
+    // level whose pixels are about one screen pixel, plus coarser levels underneath while it loads
+    var k = Math.max(0, Math.min(top, Math.floor(Math.log2(1 / s))));
+    for (var j = top; j > k; j--) { drawLevel(levels[j], j === top || j === k + 1); }
+    drawLevel(levels[k], true);
+
+    if (outlineMode === 1 || (outlineMode === 0 && hovered)) {
+      ctx.setTransform(s, 0, 0, s, view.x * dpr, view.y * dpr);
+      ctx.lineWidth = 1.5 * dpr / s;
+      cities.forEach(function (m) {
+        if (outlineMode === 0 && m !== hovered) { return; }
+        ctx.beginPath();
+        m.corners.forEach(function (p, i) { if (i) { ctx.lineTo(p[0], p[1]); } else { ctx.moveTo(p[0], p[1]); } });
+        ctx.closePath();
+        ctx.strokeStyle = m === hovered ? "#f2b33d" : "rgba(255,255,255,0.45)";
+        ctx.stroke();
+      });
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+    }
+    if (showNames) {
+      ctx.font = 600 * 1 + " " + 12 * dpr + "px Segoe UI, system-ui, sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      cities.forEach(function (m) {
+        var label = m.c.name || ("(" + m.c.x + ", " + m.c.z + ")");
+        var x = view.x * dpr + m.centre[0] * s, y = view.y * dpr + m.centre[1] * s;
+        var w = ctx.measureText(label).width + 12 * dpr, h = 18 * dpr;
+        ctx.fillStyle = "rgba(0,0,0,0.6)"; ctx.fillRect(x - w / 2, y - h / 2, w, h);
+        ctx.fillStyle = "#fff"; ctx.fillText(label, x, y + dpr);
+      });
+    }
+    scaleText.textContent = (view.s >= 1 ? Math.round(view.s * 100) : (view.s * 100).toFixed(view.s < 0.1 ? 1 : 0)) + " %";
+  }
+
+  function fit() {
+    if (!ok) { return; }
+    var w = bounds.x1 - bounds.x0, h = bounds.y1 - bounds.y0, W = canvas.clientWidth, H = canvas.clientHeight;
+    view.s = Math.min((W - 32) / w, (H - 32) / h);
+    view.x = (W - w * view.s) / 2 - bounds.x0 * view.s; view.y = (H - h * view.s) / 2 - bounds.y0 * view.s;
+    requestDraw();
+  }
+  function zoomAt(factor, sx, sy) {
+    var s = Math.max(0.002, Math.min(8, view.s * factor));
+    view.x = sx - (sx - view.x) * (s / view.s); view.y = sy - (sy - view.y) * (s / view.s); view.s = s;
+    requestDraw();
+  }
+
+  document.getElementById("fit").onclick = fit;
+  document.getElementById("one").onclick = function () { zoomAt(1 / view.s, canvas.clientWidth / 2, canvas.clientHeight / 2); };
+  names.onclick = function () { showNames = !showNames; try { localStorage.setItem("cityscope-names", showNames ? "1" : "0"); } catch (e) {} requestDraw(); };
+  outline.onclick = function () { outlineMode = (outlineMode + 1) % 3; try { localStorage.setItem("cityscope-outline", String(outlineMode)); } catch (e) {} requestDraw(); };
+
+  canvas.addEventListener("wheel", function (e) { e.preventDefault(); zoomAt(Math.pow(1.0015, -e.deltaY), e.clientX, e.clientY); }, { passive: false });
+  canvas.addEventListener("dblclick", function (e) { zoomAt(2, e.clientX, e.clientY); });
+
+  var pointers = {}, last = null, pinch = null;
+  canvas.addEventListener("pointerdown", function (e) {
+    canvas.setPointerCapture(e.pointerId); pointers[e.pointerId] = [e.clientX, e.clientY];
+    canvas.classList.add("dragging"); last = [e.clientX, e.clientY]; pinch = null;
+  });
+  canvas.addEventListener("pointermove", function (e) {
+    hover(e);
+    if (!pointers[e.pointerId]) { return; }
+    pointers[e.pointerId] = [e.clientX, e.clientY];
+    var ids = Object.keys(pointers);
+    if (ids.length >= 2) {
+      var p = pointers[ids[0]], q = pointers[ids[1]];
+      var d = Math.hypot(p[0] - q[0], p[1] - q[1]), cx = (p[0] + q[0]) / 2, cy = (p[1] + q[1]) / 2;
+      if (pinch) { view.x += cx - pinch.cx; view.y += cy - pinch.cy; zoomAt(d / pinch.d, cx, cy); }
+      pinch = { d: d, cx: cx, cy: cy };
+      return;
+    }
+    view.x += e.clientX - last[0]; view.y += e.clientY - last[1]; last = [e.clientX, e.clientY];
+    requestDraw();
+  });
+  function release(e) {
+    delete pointers[e.pointerId]; pinch = null;
+    var ids = Object.keys(pointers);
+    if (ids.length === 0) { canvas.classList.remove("dragging"); } else { last = pointers[ids[0]].slice(); }
+  }
+  canvas.addEventListener("pointerup", release);
+  canvas.addEventListener("pointercancel", release);
+  canvas.addEventListener("pointerleave", function () { tip.style.display = "none"; if (hovered) { hovered = null; requestDraw(); } });
+
+  function hover(e) {
+    if (!ok) { return; }
+    var px = (e.clientX - view.x) / view.s, py = (e.clientY - view.y) / view.s;
+    var det = A[0] * B[1] - A[1] * B[0];
+    var X = (px * B[1] - py * B[0]) / det / 64, Z = (A[0] * py - A[1] * px) / det / 64;  // region units, altitude 0
+    var found = null;
+    cities.forEach(function (m) { if (X >= m.x0 && X < m.x1 && Z >= m.z0 && Z < m.z1) { found = m; } });
+    if (found !== hovered) { hovered = found; requestDraw(); }
+    if (!found || Object.keys(pointers).length) { tip.style.display = "none"; return; }
+    tip.textContent = (found.c.name || "Unnamed city") + " · (" + found.c.x + ", " + found.c.z + ")" +
+      (found.c.established ? "" : " · not founded");
+    tip.style.display = "block";
+    tip.style.left = Math.min(e.clientX + 14, window.innerWidth - tip.offsetWidth - 8) + "px";
+    tip.style.top = Math.min(e.clientY + 14, window.innerHeight - tip.offsetHeight - 8) + "px";
+  }
+
+  window.addEventListener("keydown", function (e) {
+    if (e.key === "0") { fit(); }
+    else if (e.key === "+" || e.key === "=") { zoomAt(1.5, canvas.clientWidth / 2, canvas.clientHeight / 2); }
+    else if (e.key === "-") { zoomAt(1 / 1.5, canvas.clientWidth / 2, canvas.clientHeight / 2); }
+  });
+  window.addEventListener("resize", resize);
+  resize();
+  // a region's viewer if maps.js is here, else the viewer of the map next to it
+  loadScript("maps.js", function (found) {
+    if (found && window.CITYSCOPE_MAPS && window.CITYSCOPE_MAPS.maps && window.CITYSCOPE_MAPS.maps.length) { regionMaps = window.CITYSCOPE_MAPS; startRegion(); return; }
+    if (found && window.CITYSCOPE_MAPS) { showEmpty("No html map in this region yet: type the cheat code \"CityScope map\" in the region view."); return; }
+    loadScript("manifest.js", function () {
+      loadScript("tiles.js", function () { if (useMap(window.CITYSCOPE, window.CITYSCOPE_TILES, "")) { fit(); } });
+    });
+  });
+})();
+</script>
+</body>
+</html>
