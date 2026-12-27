@@ -65,3 +65,4 @@ GetProcAddress@8
 MoveFileA@8
 GetLastError@0
 GlobalMemoryStatus@4
+TerminateProcess@8

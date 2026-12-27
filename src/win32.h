@@ -44,6 +44,7 @@ extern "C" {
 	__declspec(dllimport) void* WINAPI VirtualAlloc(void* lpAddress, size_t dwSize, DWORD flAllocationType, DWORD flProtect);
 	__declspec(dllimport) BOOL WINAPI FlushInstructionCache(HANDLE hProcess, const void* lpBaseAddress, size_t dwSize);
 	__declspec(dllimport) HANDLE WINAPI GetCurrentProcess(void);
+	__declspec(dllimport) BOOL WINAPI TerminateProcess(HANDLE hProcess, unsigned int uExitCode);  // 1.1.0: exit guard
 	__declspec(dllimport) HMODULE WINAPI GetModuleHandleA(const char* lpModuleName);  // test28
 	__declspec(dllimport) void* WINAPI GetProcAddress(HMODULE hModule, const char* lpProcName);  // test28
 	struct MEMORYSTATUS { DWORD dwLength, dwMemoryLoad; size_t dwTotalPhys, dwAvailPhys, dwTotalPageFile, dwAvailPageFile, dwTotalVirtual, dwAvailVirtual; };

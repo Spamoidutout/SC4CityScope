@@ -1,6 +1,7 @@
 // See menu.h. Same window kit as regionbutton.cpp / loading.cpp.
 #include "menu.h"
 #include "sc4_ifaces.h"
+#include "watchdog.h"  // 1.1.0: the windows made, named by the exit guard
 
 inline void* operator new(size_t, void* where) noexcept { return where; }
 
@@ -33,7 +34,11 @@ const uint32_t kLockRead = 0x40, kLockWrite = 0x8040;
 const int32_t kButtonRight = 105, kButtonBottom = 57, kMenuRight = 318, kMenuBottom = 145;
 
 // cIGZWin
-const int kGetParentWin = 11, kChildRemove = 15, kPullToFront = 23, kGetChildFromID = 34, kGetChildAs = 37;
+// 1.1.0: kChildDestroy 17 (0x99E344, the same in every window class of the game): the child shut down (a
+// GZWinGen unsubscribes from the message server at 0x99A841, so the server no longer holds it), taken off its parent,
+// dropped by the window manager, released. ChildRemove (15, 0x99E2BD) only took it off its parent: the server kept it
+// alive to the end of the game, and its late shutdown, the window manager gone, looped forever (the exit hang).
+const int kGetParentWin = 11, kChildDestroy = 17, kPullToFront = 23, kGetChildFromID = 34, kGetChildAs = 37;
 const int kGetW = 41, kGetH = 42, kGetL = 43, kGetT = 44, kMoveTo = 56, kSetFlag = 68, kShow = 69, kHide = 70, kIsVisible = 71;
 const uint32_t kWinFlagEnabled = 2;  // winflag_enabled (attribute 0xF01B, 0x956B6D)
 const int kAsIGZWin = 3, kAddMessageFilter = 116, kRemoveMessageFilter = 117;
@@ -187,6 +192,8 @@ void* Load(void* ui, uint32_t script, uint32_t root, void*& gen)
 	gen = nullptr;
 	if (!Call<bool>(ui, 3, static_cast<const UIResKey*>(&key), gParent, root, kIIDWinGen, &gen) || !gen) { gen = nullptr; return nullptr; }
 	void* win = Call<void*>(gen, kAsIGZWin);
+	Watchdog::NoteWindow(win, script == kMenuScript ? "region menu" : "region button");
+	Watchdog::NoteWindow(gen, script == kMenuScript ? "region menu (its WinGen)" : "region button (its WinGen)");
 	if (win && gFilter) { Call<bool>(win, kAddMessageFilter, static_cast<cIGZWinMessageFilter*>(gFilter)); }
 	return win;
 }
@@ -196,7 +203,7 @@ void Unload(void*& gen, void*& win)
 	if (win) {
 		if (gFilter) { Call<bool>(win, kRemoveMessageFilter, static_cast<cIGZWinMessageFilter*>(gFilter)); }
 		void* p = Call<void*>(win, kGetParentWin);
-		if (p) { Call<bool>(p, kChildRemove, win); }
+		if (p) { Call<bool>(p, kChildDestroy, win); }  // 1.1.0: closed as the game closes its windows
 	}
 	if (gen) { Call<uint32_t>(gen, 2); }
 	gen = win = nullptr;

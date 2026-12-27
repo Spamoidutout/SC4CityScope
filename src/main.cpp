@@ -230,6 +230,11 @@ static char gNeighbourChoice[32] = "all";
 static int32_t gNeighbourAltitude = 0;
 static bool gNeighbourHalfPixel = true;
 static int32_t gNeighbourDistance = 64;
+static int32_t gNeighbourZoom3 = 64;         // 1.1.0: zoom 3: city tiles of the neighbours kept (camera held within them), 0 = whole
+static int32_t gNeighbourMemoryFloor = 400;  // 1.1.0: no neighbour picture loaded below this free address space (MB)
+static bool gNeighbourShownZoomOnly = true;  // 1.1.0: only the zoom on screen kept in memory
+static int32_t gNeighbourHaze = 50;          // 1.1.0: strength of the haze view (0 = no haze view)
+static bool gNeighbourDxt = true;             // 1.1.0: NeighborTextures=dxt (compressed) or full (32-bit)
 static bool gNeighbourClick = true;
 static bool gNeighbourSharp = true;  // 0.9.13: neighbours drawn texel for texel
 static int32_t gNeighbourTiles45 = -1;  // 0.9.14: zooms 4 and 5: 512 px tiles of the neighbours kept beyond the city outline
@@ -270,8 +275,12 @@ static uint32_t gToggleButton = 0;     // 0.9.22: right click on this button (th
 static volatile bool gTogglePending = false;
 static bool gCheckUnchanged = false;   // set around StartTraversal by the change of city: skip the photo if nothing changed
 static int32_t gSwitchUnchanged = -1;  // index of the open city kept without a photo (its pictures still current)
+// 1.1.0: "Save, photograph and go", day or night alike: the city saved first, then set to Day Only as the cities of a
+// traversal are opened, photographed like them, and left without being saved again
+static bool gDaylightHold = false;     // the photo of the open city waits (save, then Day Only) before its first zoom
 static int32_t OccupantChanges() { return gOccCount[0] + gOccCount[1] + gOccCount[2] + gOccCount[3]; }
 static bool gMuteDuringPhotos = true;  // 0.9.28: the game's sounds and music off while a traversal opens cities
+static int32_t gExitGuardSec = 8;      // 1.1.0 (8, under the 10 s of SC4AdvisorControl): the game still there this long after its last shutdown step: ended (0 = never)
 static bool gMuted = false;
 static bool gLoadingScreen = true;  // 0.9.27: loading screen over the game while a traversal opens cities
 static uint32_t gLoadingKeepTick = 0;
@@ -340,15 +349,54 @@ static bool CameraLimitCheat(const char* s)
 	return true;
 }
 
-// 0.9.21: "CityScope off" / "CityScope on": CityScope switched off in the game (not in the ini) to compare.
-static bool gLiveOff = false;
-static void SetLiveOff(bool off, const char* by)
+// 1.1.0: exit guard. Started at the game's last shutdown step for CityScope; if the process is still there gExitGuardSec
+// later (ExitProcess ends every thread, this one included, when the game quits normally), the place where the game's
+// main thread is stuck is logged and the process is ended, as the Task Manager would.
+extern "C" __declspec(dllimport) HANDLE WINAPI CreateThread(void*, size_t, DWORD(WINAPI*)(void*), void*, DWORD, DWORD*);
+extern "C" __declspec(dllimport) void WINAPI Sleep(DWORD);
+static DWORD WINAPI ExitGuardRun(void*)
 {
-	gLiveOff = off;
-	if (gNeighboursReady) { Neighbours::SetActive(!gLiveOff); }
-	if (gLiveOff) { Log("CityScope OFF (%s): neighbors hidden and not clickable, camera free, no freeze watch, until switched on again or the next start of the game.", by); }
-	else { Log("CityScope ON again (%s).", by); }
+	Sleep(static_cast<DWORD>(gExitGuardSec) * 1000);
+	char text[1100];
+	wsprintfA(text, "Exit guard: the game is still running %d s after its last shutdown step; ", gExitGuardSec);
+	const size_t n = StrLen(text);
+	Watchdog::DescribeMainThread(text + n, sizeof(text) - n);
+	LogTry(text, 500);
+	{	// 1.1.0: the window the game is stuck on, if it is stuck in its loop over a window's children
+		static char stuck[1000];
+		Watchdog::DescribeStuckWindow(stuck, sizeof(stuck));
+		if (stuck[0]) {
+			static char line[1040];
+			wsprintfA(line, "Exit guard: %s.", stuck);
+			LogTry(line, 500);
+		}
+		else { LogTry("Exit guard: the game is not in its loop over a window's children (exe 0x99DD6F).", 500); }
+	}
+	LogTry("Exit guard: process ended by CityScope, as the Task Manager would (ExitGuard=0 in CityScope.ini: never).", 500);
+	TerminateProcess(GetCurrentProcess(), 0);
+	return 0;
 }
+
+// 0.9.21: "CityScope off" / "CityScope on": CityScope switched off in the game (not in the ini) to compare.
+// 1.1.0: the right click on the button goes round three views: full, haze, off; each city opens in full view.
+static bool gLiveOff = false;
+static int32_t gViewState = 0;  // 0 full view, 1 haze, 2 off
+static void SetViewState(int32_t state, const char* by)
+{
+	if (state == 1 && gNeighbourHaze <= 0) { state = 2; }
+	const int32_t previous = gViewState;
+	gViewState = state;
+	gLiveOff = state == 2;
+	// off: the haze left now (its pictures freed; the plain ones loaded when switched on again)
+	const bool reload = gNeighboursReady && Neighbours::SetHaze(state == 1);
+	if (gNeighboursReady) { Neighbours::SetActive(!gLiveOff); }
+	if (by == nullptr) { return; }
+	if (state == 2) { Log("CityScope OFF (%s): neighbors hidden and not clickable, camera free, no freeze watch, until switched on again or another city is opened.", by); }
+	else if (state == 1) { Log("CityScope view (%s): haze %d%s.", by, gNeighbourHaze, reload ? ", pictures loaded again" : ""); }
+	else if (previous == 2) { Log("CityScope ON again (%s): full view%s.", by, reload ? ", pictures loaded again" : ""); }
+	else { Log("CityScope view (%s): full view%s.", by, reload ? ", pictures loaded again" : ""); }
+}
+static void SetLiveOff(bool off, const char* by) { SetViewState(off ? 2 : 0, by); }
 static bool OnOffCheat(const char* s)
 {
 	const char* p = s;
@@ -531,6 +579,8 @@ static void LoadSettings()
 	}
 	gLoadingScreen = GetPrivateProfileIntA(kIniSection, "LoadingScreen", 1, iniPath) != 0;
 	gMuteDuringPhotos = GetPrivateProfileIntA(kIniSection, "MuteDuringPhotos", 1, iniPath) != 0;
+	gExitGuardSec = static_cast<int32_t>(GetPrivateProfileIntA(kIniSection, "ExitGuard", 8, iniPath));  // 1.1.0 (8)
+	if (gExitGuardSec < 0 || gExitGuardSec > 600) { gExitGuardSec = 8; }
 	{
 		char text[64];
 		GetPrivateProfileStringA(kIniSection, "NeighborHoverColor", "64,89,115", text, sizeof(text), iniPath);
@@ -547,6 +597,18 @@ static void LoadSettings()
 	if (gNeighbourDistance < 0 || gNeighbourDistance > 1024) { gNeighbourDistance = 64; }
 	gNeighbourTerrain = static_cast<int32_t>(GetPrivateProfileIntA(kIniSection, "NeighborGroundAltitude", 250, iniPath));
 	if (gNeighbourTerrain < 0 || gNeighbourTerrain > 5000) { gNeighbourTerrain = 250; }
+	gNeighbourZoom3 = static_cast<int32_t>(GetPrivateProfileIntA(kIniSection, "NeighborDistanceZoom3", 64, iniPath));  // 1.1.0
+	if (gNeighbourZoom3 < 0 || gNeighbourZoom3 > 1024) { gNeighbourZoom3 = 64; }
+	gNeighbourMemoryFloor = static_cast<int32_t>(GetPrivateProfileIntA(kIniSection, "NeighborMemoryFloor", 400, iniPath));
+	if (gNeighbourMemoryFloor < 0 || gNeighbourMemoryFloor > 3000) { gNeighbourMemoryFloor = 400; }
+	gNeighbourShownZoomOnly = GetPrivateProfileIntA(kIniSection, "NeighborShownZoomOnly", 0, iniPath) != 0;  // 1.1.0: 0 (compressed textures: little memory)
+	gNeighbourHaze = static_cast<int32_t>(GetPrivateProfileIntA(kIniSection, "NeighborHaze", 50, iniPath));
+	if (gNeighbourHaze < 0 || gNeighbourHaze > 100) { gNeighbourHaze = 50; }
+	{	// 1.1.0
+		char textures[16] = "";
+		GetPrivateProfileStringA(kIniSection, "NeighborTextures", "dxt", textures, sizeof(textures), iniPath);
+		gNeighbourDxt = !StrEqualsNoCase(textures, "full");
+	}
 	Log("Neighbors in the city view: %s (set \"%s\", %d tiles beyond the city, plane altitude %d m, %s).", gNeighbours ? "yes" : "no", gNeighbourChoice, gNeighbourDistance, gNeighbourAltitude,
 		gNeighbourSharp ? "sharp" : "smooth");
 	{
@@ -563,7 +625,25 @@ static void LoadSettings()
 				l[0][0], l[0][1], l[0][2], l[0][3], l[1][0], l[1][1], l[1][2], l[1][3], l[2][0], l[2][1], l[2][2], l[2][3]);
 		}
 	}
-	if (gToggleButton) { Log("Right click on the button 0x%08X in a city: CityScope off / on.", gToggleButton); }
+	if (gExitGuardSec > 0) {	// 1.1.0
+		Log("Exit guard: if the game is still running %d s after its last shutdown step, CityScope notes where it is stuck and ends it.", gExitGuardSec);
+	}
+	else { Log("Exit guard: off (ExitGuard=0)."); }
+	if (gNeighbourZoom3 > 0) {	// 1.1.0
+		Log("Zoom 3: neighbors kept up to %d m beyond the city (NeighborDistanceZoom3=%d), camera held within them.", gNeighbourZoom3 * 16, gNeighbourZoom3);
+	}
+	else { Log("Zoom 3: whole neighbors, camera free (NeighborDistanceZoom3=0)."); }
+	Log("Memory: %s; no neighbor picture loaded below %d MB of free address space%s.",
+		gNeighbourShownZoomOnly ? "only the zoom on screen kept (the others loaded when the view changes zoom)" : "every zoom of the view rotation kept",
+		gNeighbourMemoryFloor, gNeighbourMemoryFloor ? "" : " (no floor)");
+	Log("Neighbor textures: %s; the empty parts of the pictures left out (pieces of 512, 256 and 128 px).",
+		gNeighbourDxt ? "compressed if the graphics driver takes them (DXT1: an eighth of the memory of 32-bit ones; DXT5, a quarter, for the pictures the card smooths)"
+		: "32-bit (NeighborTextures=full)");
+	if (gToggleButton) {
+		Log("Right click on the button 0x%08X in a city: full view -> %s -> CityScope off -> full view (each city opens in full view).", gToggleButton,
+			gNeighbourHaze > 0 ? "haze" : "(no haze: NeighborHaze=0)");
+		if (gNeighbourHaze > 0) { Log("Haze: %d (paler, bluish neighbors).", gNeighbourHaze); }
+	}
 	else { Log("ToggleButton not set: each right click in a city logs the windows under the mouse (to find the mayor button's id)."); }
 	{	// test22: the windows file was renamed; the old one, loaded after the new one (name order), would hide its windows
 		char old[600];
@@ -1163,7 +1243,7 @@ static uint8_t* TimeModePreference()
 	uint8_t* p = app ? reinterpret_cast<uint8_t*>(app->GetPreferences()) : nullptr;
 	return (p && *p <= 2) ? p : nullptr;
 }
-static void ForceDayOnly()
+static void ForceDayOnly(bool openCity = false)
 {
 	if (gSavedTimeMode >= 0) { return; }
 	uint8_t* p = TimeModePreference();
@@ -1175,7 +1255,8 @@ static void ForceDayOnly()
 	gSavedTimeMode = *p;
 	if (*p != 1) {
 		*p = 1;
-		Log("Cities opened by day %s (the game's setting \"%s\" is put back at the end).", gThumbsRun ? "for their thumbnails" : "for the photos", TimeModeName(gSavedTimeMode));
+		if (openCity) { Log("  the game's setting \"%s\" is put back before the chosen city opens.", TimeModeName(gSavedTimeMode)); }
+		else { Log("Cities opened by day %s (the game's setting \"%s\" is put back at the end).", gThumbsRun ? "for their thumbnails" : "for the photos", TimeModeName(gSavedTimeMode)); }
 	}
 }
 static void RestoreTimeMode()
@@ -1309,6 +1390,62 @@ static void PutOutBuildingLights(char* out)
 	if (still) { wsprintfA(out, "; building lights: %d of %d on, %d still on after putting them out", lit, all, still); }
 	else { wsprintfA(out, "; building lights: %d of %d on, put out", lit, all); }
 }
+// 1.1.0: the open city set to Day Only where it is, for its photo before leaving, as the cities of a traversal are
+// opened (it has just been saved, and is left without being saved again: nothing done here is kept). As the game's own Day Only command does it
+// (exe 0x7F2B4B): the clock's day/night notifications on (slot 29), its visual time mode "day only" (slot 5, 0x445780:
+// visual time 12:00). The game then does the rest from its messages: the clock tells the lot developer (0x44778234:
+// buildings put out at once) and the view (0x44778233: its lighting set to the hour, 0x7E6E40), whose lighting manager,
+// turning to day, posts "end of night" 0xC9DA96E8 (0x7D9F0F): street lamps put out at once (0x613950), vehicles, night
+// props in 8 batches on the animation ticks (0x6F0EC0). Only setting the light of the photos at noon is not enough: the
+// game's photo function puts the real hour back after leaving photo mode (0x5DE884, 0x5DE895), at night its lighting
+// then posts "night" again after every photo.
+static bool SetCityDayOnly()
+{
+	cISC4App* app = GetApp();
+	cISC4City* city = app ? app->GetCity() : nullptr;
+	cISC424HourClock* clock = city ? city->Get24HourClock() : nullptr;
+	if (!clock) { return false; }
+	ForceDayOnly(true);  // the game's preference, as its command writes it (the player's put back by FinishTraversal)
+	void** vt = *reinterpret_cast<void***>(clock);
+	reinterpret_cast<void(__thiscall*)(void*, bool)>(vt[29])(clock, true);   // EnableDayNightTransitionNotifications
+	reinterpret_cast<void(__thiscall*)(void*, int32_t)>(vt[5])(clock, 1);    // SetVisualTimeMode(day only)
+	return true;
+}
+// The light the game's lighting manager last told the game about (+0x98 kept at +0xB0, even in photo mode): day when its
+// red is at least the game's own threshold [0xB0DC70] (0.8), the one that decides "end of night" / "night".
+static const uintptr_t kLightingNightThreshold = 0xB0DC70;
+static bool LightingSaysDay(int32_t* redPercent)
+{
+	uint8_t* lm = LightingManager();
+	if (!lm) { if (redPercent) { *redPercent = -1; } return false; }
+	const float red = *reinterpret_cast<const float*>(lm + 0xB0);
+	if (redPercent) { *redPercent = static_cast<int32_t>(red * 100.0f + 0.5f); }
+	return red >= *reinterpret_cast<const float*>(kLightingNightThreshold);
+}
+// The night props of the open city: the game turns them to day in batches after "end of night"; its 0x6F10E0(false)
+// sets them all at once and ends that transition, as it does when a city opens (call checked at 0x6F5059: "push 0 /
+// call 0x6F10E0"). They belong to the city's prop developer (1.1.0: cISC4City slot 41 GetPropDeveloper, the city's
+// [+0x14C], made with the interface 0xE9A1F4B6 at exe 0x45AC3D; not slot 35, the prop manager [+0x130], another
+// object: "not as expected"): vtable 0xAB29F8, its props from +0xA20 to +0xA24.
+// Returns the number of props, -1 if the game's code is not as expected, -2 without a prop developer.
+static const uintptr_t kPropDeveloperVtable = 0xAB29F8;
+static const uintptr_t kPropsNightSet = 0x6F10E0;  // thiscall(prop developer, bool night)
+static const uintptr_t kPropsDayCall = 0x6F5059;
+static int32_t PutOutNightProps()
+{
+	cISC4App* app = GetApp();
+	cISC4City* city = app ? app->GetCity() : nullptr;
+	uint8_t* pm = city ? reinterpret_cast<uint8_t*>(city->GetPropDeveloper()) : nullptr;
+	if (!pm) { return -2; }
+	const uint8_t* call = reinterpret_cast<const uint8_t*>(kPropsDayCall);
+	if (*reinterpret_cast<const uintptr_t*>(pm) != kPropDeveloperVtable || call[0] != 0x6A || call[1] != 0x00 || !IsCallTo(kPropsDayCall + 2, kPropsNightSet)) { return -1; }
+	const uint8_t* first = *reinterpret_cast<uint8_t* const*>(pm + 0xA20);
+	const uint8_t* end = *reinterpret_cast<uint8_t* const*>(pm + 0xA24);
+	const int32_t count = end > first ? static_cast<int32_t>((end - first) / 4) : 0;
+	reinterpret_cast<void(__thiscall*)(void*, bool)>(kPropsNightSet)(pm, false);
+	return count;
+}
+
 static void Zoom4Band(int32_t& bx, int32_t& by)
 {
 	bx = by = 0;
@@ -1635,6 +1772,21 @@ struct RegionCity
 };
 
 
+// 1.1.0: position of a city of the region. The game's cISC4RegionalCity::GetPosition (0x4ABA70) writes x and z but does
+// not set al: the bool it returns is the low byte of z, false on the northernmost row (z = 0), where the open city was
+// then "unknown" (no neighbours shown, no photo of the open city, not remembered as the last city played). Its return
+// value is not used: the position is read from what it wrote (both start out of range).
+static bool RegionalCityPosition(cISC4RegionalCity* rc, int32_t& x, int32_t& z)
+{
+	if (!rc) { return false; }
+	int32_t px = -0x40000000, pz = -0x40000000;
+	rc->GetPosition(px, pz);
+	if (px < 0 || pz < 0 || px > 0xFFFF || pz > 0xFFFF) { return false; }
+	x = px;
+	z = pz;
+	return true;
+}
+
 // Connections of a city with its neighbours (cISC4RegionalCity::GetAllConnections into an SC4List: one pointer to a
 // root node {next, prev, value} made with the game's allocator). The values are not ours to release.
 static int32_t CountConnections(cISC4RegionalCity* rc, int32_t* otherSide = nullptr, int32_t otherCap = 0, int32_t* otherCount = nullptr)
@@ -1662,7 +1814,7 @@ static int32_t CountConnections(cISC4RegionalCity* rc, int32_t* otherSide = null
 			cISC4RegionalCity* other = (otherSide && otherCount && n->value)
 				? (*reinterpret_cast<OtherSideFn* const*>(n->value))[9](n->value) : nullptr;
 			int32_t ox = 0, oz = 0;
-			if (other && other != rc && other->GetPosition(ox, oz) && *otherCount < otherCap) {
+			if (other && other != rc && RegionalCityPosition(other, ox, oz) && *otherCount < otherCap) {
 				otherSide[*otherCount * 2] = ox;
 				otherSide[*otherCount * 2 + 1] = oz;
 				++*otherCount;
@@ -2884,7 +3036,7 @@ static void RememberPlayedCity()
 	cISC4Region* region = app ? app->GetRegion() : nullptr;
 	if (!rc || !region) { return; }
 	int32_t x = 0, z = 0;
-	if (!rc->GetPosition(x, z)) { return; }
+	if (!RegionalCityPosition(rc, x, z)) { return; }
 	const SC4String* name = region->GetName();
 	const char* raw = name ? reinterpret_cast<const cIGZString*>(name)->ToChar() : nullptr;
 	gLastPlayedValid = true;
@@ -2960,6 +3112,40 @@ static bool OpenCityUnchanged(RegionCity& c, char* why, size_t cap)
 
 // 0.9.24: returns -1 refused (nothing started), 0 nothing to photograph (layers up to date, or the open city unchanged),
 // 1 started.
+// The game's dialogs off (put back by FinishTraversal): during a traversal, and (1.1.0) during the photo of the
+// open city before leaving it.
+static void PopupsOff(cISC4App* app)
+{
+	if (app && app->GetPopupDialogsEnabled()) {
+		app->SetPopupDialogsEnabled(false);
+		gRestorePopups = true;
+	}
+}
+// The simulation of the open city paused: a city opened by a traversal, and (1.1.0) the open city photographed
+// before leaving it (saved before; left without being saved again).
+static void PauseCitySimulation(cISC4App* app)
+{
+	cISC4City* city = app ? app->GetCity() : nullptr;
+	if (city) {
+		cISC4Simulator* sim = city->GetSimulator();
+		if (sim && !sim->IsPaused()) { sim->Pause(); }
+	}
+}
+
+// The layer writing on a core of its own (the game limited to one core): during a traversal, and (1.1.0) during
+// the photo of the open city before leaving it. Given back by FinishTraversal (Tiles::WriterCoreEnd).
+static void LendWriterCore(const char* during)
+{
+	if (!gAllCoresAssembly) { return; }
+	const int32_t lent = Tiles::WriterCoreBegin();
+	if (lent > 0) {
+		Log("Layer writing on a core of its own during the %s (the game's main thread stays on its core).", during);
+		// 0.9.28: Windows gives the widened mask to every thread of the game: they are put back on its cores
+		Log("  the game's own threads stay on its cores: %d had been given the lent core too, put back.", Tiles::WriterFirstPutBack());
+	}
+	else if (lent < 0) { Log("Layer writing: no extra core (the game's cores are shared)."); }
+}
+
 static int32_t StartTraversal(int32_t zoomMask, int32_t scope)
 {
 	const bool openCity = scope == 2;  // the open city only, photographed where it is (change of city)
@@ -2987,7 +3173,7 @@ static int32_t StartTraversal(int32_t zoomMask, int32_t scope)
 	int32_t openX = -1, openZ = -1;
 	if (openCity) {
 		cISC4RegionalCity* rc = app->GetRegionalCity();
-		if (!app->GetCity() || !rc || !rc->GetPosition(openX, openZ)) { Log("Impossible: no city open."); return -1; }
+		if (!app->GetCity() || !rc || !RegionalCityPosition(rc, openX, openZ)) { Log("Impossible: no city open."); return -1; }
 	}
 	if (!(zoomMask & 0x3E)) { Log("Zoom not available in this version (zooms 1 to %d only).", kMaxZoom); return -1; }
 	cISC4Region* region = app->GetRegion();
@@ -3299,6 +3485,11 @@ static int32_t StartTraversal(int32_t zoomMask, int32_t scope)
 			Log("Photo before leaving: needed (%s).", why);
 		}
 		gCityIndex = openIndex;
+		// 1.1.0: as in a traversal: the game's dialogs and sound off during the photo, a core of its own for
+		// the layer writing (all put back by FinishTraversal)
+		PopupsOff(app);
+		MuteGameSound();
+		LendWriterCore("photo");
 		gTraversal = Traversal::InCity;
 		gCityLoadedTick = GetTickCount() - 600000;  // already loaded: no wait before the first zoom
 		gCityIdleCount = 0;
@@ -3318,21 +3509,10 @@ static int32_t StartTraversal(int32_t zoomMask, int32_t scope)
 		Log(gZoom4WholeRun ? "Nothing to photograph: layers up to date (the html map follows)." : "Nothing to photograph: layers up to date. Html map: cheat code \"CityScope map\" whenever you want to see it.");
 		return 0;
 	}
-	if (gAllCoresAssembly && !gThumbsRun) {
-		const int32_t lent = Tiles::WriterCoreBegin();
-		if (lent > 0) {
-			Log("Layer writing on a core of its own during the traversal (the game's main thread stays on its core).");
-			// 0.9.28: Windows gives the widened mask to every thread of the game: they are put back on its cores
-			Log("  the game's own threads stay on its cores: %d had been given the lent core too, put back.", Tiles::WriterFirstPutBack());
-		}
-		else if (lent < 0) { Log("Layer writing: no extra core (the game's cores are shared)."); }
-	}
+	if (!gThumbsRun) { LendWriterCore("traversal"); }
 	Log(gThumbsRun ? "Cities are opened, saved by the game, then closed. Esc key: stop after the current city."
 		: "Cities are opened then closed WITHOUT saving. Esc key: stop after the current city.");
-	if (app->GetPopupDialogsEnabled()) {
-		app->SetPopupDialogsEnabled(false);
-		gRestorePopups = true;
-	}
+	PopupsOff(app);
 	gTraversal = Traversal::LoadPending;
 	gLoadPosted = false;
 	if (!PostLoadNextCity()) { gCancel = true; FinishTraversal(); return -1; }
@@ -3400,11 +3580,7 @@ static void LoadNextCity()
 			++gCityIndex;
 			continue;
 		}
-		cISC4City* city = app->GetCity();
-		if (city) {
-			cISC4Simulator* sim = city->GetSimulator();
-			if (sim && !sim->IsPaused()) { sim->Pause(); }
-		}
+		PauseCitySimulation(app);
 		gTraversal = Traversal::InCity;
 		gCityLoadedTick = GetTickCount();
 		gCityIdleCount = 0;
@@ -3515,6 +3691,7 @@ static void ThumbsCityIdle(cISC4App* app)
 static void TraversalCityIdle()
 {
 	LoaderMeasureIdle();
+	if (gDaylightHold) { return; }  // 1.1.0: the city is saved, then set to Day Only, before its first zoom (SwitchIdle)
 	cISC4App* app = GetApp();
 	if (!app) { return; }
 	++gCityIdleCount;
@@ -3672,8 +3849,11 @@ static void OnRegionReady()
 // ------------------------------------------------------------------------
 // Change of city: query tool click on a neighbour -> confirmation -> photo (optional) -> save -> region -> load
 // ------------------------------------------------------------------------
-enum class Switch { None, Ask, Asking, Photo, Photographing, Save, Leave, Leaving, LoadPosted };
+enum class Switch { None, Ask, Asking, Photo, SaveFirst, Daylight, Photographing, Save, Leave, Leaving, LoadPosted };
 static Switch gSwitch = Switch::None;
+static int32_t gDaylightStep = 0;    // 1.1.0: 0 Day Only to set, 1 waiting for the game's day, 2 a few idles more, 3 the water redone
+static uint32_t gDaylightTick = 0;
+static int32_t gDaylightIdles = 0;
 static Neighbours::City gSwitchTarget;
 static int32_t gSwitchCity = -1;   // index of the city left in gCities (photo done), else -1
 static uint32_t gSwitchTick = 0;
@@ -3697,6 +3877,7 @@ static void EndSwitchScreen()
 static void CancelSwitch(const char* why)
 {
 	Log("Change of city cancelled: %s", why);
+	gDaylightHold = false;
 	EndSwitchScreen();
 	if (gViewZoomBeforePhoto >= 0) { SetViewZoom(gViewZoomBeforePhoto); gViewZoomBeforePhoto = -1; }
 	if (gViewRotationBeforePhoto >= 0 && ViewRotation() != gViewRotationBeforePhoto) { SetViewRotation(gViewRotationBeforePhoto); }  // test18
@@ -3704,6 +3885,30 @@ static void CancelSwitch(const char* why)
 	if (Confirm::IsOpen()) { Confirm::Close(); }
 	if (gSwitchCity >= 0 || gPhotoForSwitchDone) { gPhotoForSwitchDone = false; gSwitchCity = -1; FinishTraversal(); }
 	gSwitch = Switch::None;
+}
+
+// 1.1.0: end of the photo before leaving: the city was saved before it, so it is left without being saved again,
+// whatever happened (Esc, photo impossible): nothing done to it for the photo is kept. complete: every zoom photographed.
+static void EndPhotoAndLeave(bool complete)
+{
+	if (complete && gSwitchCity >= 0 && gSwitchCity < gCityCount) {
+		// its pictures show the city as saved before the photo: date and fingerprint of that file for every map
+		RegionCity& c = gCities[gSwitchCity];
+		c.fileOk = c.path[0] && GetFileStamp(c.path, c.fileTime, &c.fileSize);
+		for (int32_t k = 0; k < gMapCount && c.fileOk; ++k) {
+			SelectMap(k, false);
+			UpdateState(c);
+			Fingerprint::Save(gRegionFolder, c.x, c.z, c.path);
+		}
+	}
+	gDaylightHold = false;
+	gPhotoForSwitch = gPhotoForSwitchDone = false;
+	gViewZoomBeforePhoto = gViewRotationBeforePhoto = -1;  // not put back: the city is not saved again
+	gSwitchCity = -1;
+	FinishTraversal();  // the player's day/night setting back; the maps are assembled in the background meanwhile
+	Log("Back to the region without saving again (the city was saved before its photo).");
+	gSwitch = Switch::Leave;
+	gSwitchTick = GetTickCount();
 }
 
 static void SwitchIdle()
@@ -3718,12 +3923,9 @@ static void SwitchIdle()
 		char question[200];
 		wsprintfA(question, "Go to \"%s\"?", name);
 		const bool nothing = gOccCounting && OccupantChanges() == 0;
-		bool night = false;
-		CityClock(nullptr, &night);
 		const bool assembling = gTraversal != Traversal::Idle;  // 0.9.26: no more silent wait for the end of an assembly
 		const char* photoLine = assembling ? "A map is being assembled: no photo possible now."
-			: (night ? "It is night: no photo now (done later by day)."
-			: (nothing ? "Nothing built or removed: photo only if outdated." : "A photo updates its picture for CityScope."));
+			: (nothing ? "Nothing built or removed: photo only if outdated." : "A photo updates its picture for CityScope.");
 		// 0.9.28: save and go / save, photograph and go / go without saving / cancel
 		const char* lines[5] = { "Change city", "", question, photoLine, "Without saving, the unsaved changes are lost." };
 		const char* buttons[4] = { "Save and go", "Save, photograph and go", "Go without saving", "Cancel" };
@@ -3763,13 +3965,6 @@ static void SwitchIdle()
 			gSwitch = Switch::Save;
 			return;
 		}
-		// 0.9.26: night in the city: its street lamps are lit; it will be opened by day by the next traversal
-		bool night = false;
-		if (CityClock(nullptr, &night) && night) {
-			Log("Photo before leaving: skipped, it is night in the city (street lamps lit): it will be photographed by day by the next CityScope traversal that covers it.");
-			gSwitch = Switch::Save;
-			return;
-		}
 		gPhotoForSwitchDone = false;
 		gCancel = false;
 		gSwitchUnchanged = -1;
@@ -3790,17 +3985,93 @@ static void SwitchIdle()
 			return;
 		}
 		gSwitchCity = gCityIndex;
+		// 1.1.0: saved first, then photographed as in a traversal (Day Only, as its cities are opened), left without
+		// being saved again
+		gDaylightHold = true;
+		gSwitch = Switch::SaveFirst;
+		return;
+	}
+	case Switch::SaveFirst: {	// 1.1.0: the city as the player left it, before its photo
+		Log("Saving the city before its photo...");
+		Watchdog::Arm(false);  // a long save is not a freeze (armed again at the next idle)
+		const uint32_t t0 = GetTickCount();
+		if (!app->SaveCity(false)) { CancelSwitch("the save failed (the city stays open)."); return; }
+		Log("  city saved in %u ms.", GetTickCount() - t0);
+		if (gSwitchCity >= 0 && gSwitchCity < gCityCount) {	// the photo shows this file: its date read again
+			RegionCity& c = gCities[gSwitchCity];
+			c.fileOk = c.path[0] && GetFileStamp(c.path, c.fileTime, &c.fileSize);
+		}
+		gDaylightStep = 0;
+		gSwitch = Switch::Daylight;
+		return;
+	}
+	case Switch::Daylight: {	// 1.1.0: Day Only set as the game's command does it, then the photo released
+		const uint32_t now = GetTickCount();
+		if (gCancel) { gCancel = false; Log("Esc key: no photo (the city is already saved)."); EndPhotoAndLeave(false); return; }
+		if (gDaylightStep == 0) {
+			// 1.1.0: from here the city is as one opened by a traversal: its simulation paused, no neighbors
+			// around it (none in a traversal: their pictures and textures freed, camera free), then Day Only
+			MemWatch::Where("photo before leaving");
+			PauseCitySimulation(app);
+			if (gNeighboursReady) { Neighbours::OnCityClosing(); }
+			int32_t mode = -1;
+			bool night = false;
+			CityClock(&mode, &night);
+			if (!SetCityDayOnly()) { Log("  the city's clock was not found: no photo (the city is already saved)."); EndPhotoAndLeave(false); return; }
+			Log("  Day Only set in the city as the game's own command sets it (clock before: %s, night %s).", TimeModeName(mode), night ? "yes" : "no");
+			gDaylightTick = now;
+			gDaylightIdles = 0;
+			gDaylightStep = 1;
+			return;
+		}
+		if (gDaylightStep == 1) {	// the clock, then the game's lighting (which tells "end of night" at night) at day
+			bool night = true;
+			CityClock(nullptr, &night);
+			int32_t red = -1;
+			const bool day = LightingSaysDay(&red);
+			if (night || !day) {
+				if (now - gDaylightTick < 10000) { return; }
+				Log("  the city did not turn to day within 10 s (clock night %s, light of the game %d %% red): photographed as it is.", night ? "yes" : "no", red);
+			}
+			gDaylightIdles = 0;
+			gDaylightStep = 2;
+			return;
+		}
+		if (gDaylightStep == 2) {	// a few idles more: "end of night" (at night), posted by the lighting, handled (street lamps, vehicles)
+			if (++gDaylightIdles < 3 || now - gDaylightTick < 300) { return; }
+			char lights[96];
+			PutOutBuildingLights(lights);  // the game has put them out (lot developer): counted, the rest put out
+			const int32_t props = PutOutNightProps();
+			char propsText[128];  // 1.1.0: was 80, the longest text cut ("left to the .")
+			if (props >= 0) { wsprintfA(propsText, "night props set to day at once (%d props)", props); }
+			else { StrCopy(propsText, sizeof(propsText), props == -1 ? "night props: the game's code is not as expected (another plugin?), left to the game" : "night props: no prop developer"); }
+			int32_t red = -1;
+			LightingSaysDay(&red);
+			Log("  city in Day Only after %u ms (light of the game %d %% red)%s; %s.", now - gDaylightTick, red, lights, propsText);
+			RefreshTerrainWater();  // the water colours redone by the game at the next frame, at the light of the photos
+			gDaylightIdles = 0;
+			gDaylightStep = 3;
+			return;
+		}
+		if (++gDaylightIdles < 2) { return; }
+		gDaylightHold = false;
+		gCityLoadedTick = now;  // the photo waits for the game's loader as after an opening (models of the buildings put out)
+		gCityIdleCount = 0;
 		gSwitch = Switch::Photographing;
 		return;
 	}
 	case Switch::Photographing:
 		if (!gPhotoForSwitchDone) {
-			if (gTraversal == Traversal::Idle) { gSwitch = Switch::Save; }  // stopped without finishing
+			if (gTraversal == Traversal::Idle) { EndPhotoAndLeave(false); }  // stopped without finishing
 			return;
 		}
 		gPhotoForSwitchDone = false;
-		if (gCancel) { gCancel = false; CancelSwitch("Esc key during the photo."); return; }
-		gSwitch = Switch::Save;
+		{	// 1.1.0: already saved: left without saving again, Esc included
+			const bool cancelled = gCancel;
+			gCancel = false;
+			if (cancelled) { Log("Esc key during the photo: leaving all the same (the city is already saved)."); }
+			EndPhotoAndLeave(!cancelled && gSwitchCity >= 0 && gSwitchCity < gCityCount && gCities[gSwitchCity].exported);
+		}
 		return;
 	case Switch::Save: {
 		{	// the player's zoom and (test18) view rotation, saved with the city
@@ -3816,19 +4087,7 @@ static void SwitchIdle()
 		const uint32_t t0 = GetTickCount();
 		if (!app->SaveCity(false)) { CancelSwitch("the save failed (the city stays open)."); return; }
 		Log("  city saved in %u ms.", GetTickCount() - t0);
-		if (gSwitchCity >= 0 && gSwitchCity < gCityCount) {
-			// its pictures show the saved city: new date and fingerprint of the file, so it is not redone later
-			RegionCity& c = gCities[gSwitchCity];
-			c.fileOk = c.path[0] && GetFileStamp(c.path, c.fileTime, &c.fileSize);
-			for (int32_t k = 0; k < gMapCount && c.fileOk; ++k) {
-				SelectMap(k, false);
-				UpdateState(c);
-				Fingerprint::Save(gRegionFolder, c.x, c.z, c.path);
-			}
-			gSwitchCity = -1;
-			FinishTraversal();  // the maps are assembled in the background meanwhile
-		}
-		else if (gSwitchUnchanged >= 0 && gSwitchUnchanged < gCityCount) {
+		if (gSwitchUnchanged >= 0 && gSwitchUnchanged < gCityCount) {
 			// 0.9.20: nothing changed: its pictures still show the city just saved (new date and fingerprint kept)
 			RegionCity& c = gCities[gSwitchUnchanged];
 			c.fileOk = c.path[0] && GetFileStamp(c.path, c.fileTime, &c.fileSize);
@@ -4213,7 +4472,7 @@ public:
 	bool OnIdle(uint32_t) override
 	{
 		Watchdog::Beat();  // 0.9.19: freeze detector, armed in a city whose neighbours are shown, outside traversals
-		if (gTogglePending) { gTogglePending = false; SetLiveOff(!gLiveOff, "right click on the button"); }  // 0.9.22
+		if (gTogglePending) { gTogglePending = false; SetViewState((gViewState + 1) % 3, "right click on the button"); }  // 0.9.22; 1.1.0: 3 views
 		if (gOccArmPending) {	// 0.9.20: changes of the open city counted once the game has finished loading it
 			cISC4App* app = GetApp();
 			const LoaderState l = ReadLoader();
@@ -4480,7 +4739,7 @@ static void ShowNeighbours()
 	cISC4Region* region = app ? app->GetRegion() : nullptr;
 	if (!city || !rc || !region) { Log("Neighbors: city or region not found."); return; }
 	Neighbours::City open = { 0, 0, 1, "" };
-	if (!rc->GetPosition(open.x, open.z)) { Log("Neighbors: unknown city position."); return; }
+	if (!RegionalCityPosition(rc, open.x, open.z)) { Log("Neighbors: unknown city position."); return; }
 	open.size = RoundToInt(city->SizeX() / 1024.0f);
 	if (open.size != 1 && open.size != 2 && open.size != 4) { Log("Neighbors: unexpected city size."); return; }
 
@@ -4675,6 +4934,10 @@ static void ReloadSettings(const char* by)
 		Neighbours::SetSharp(gNeighbourSharp);
 		Neighbours::SetZoom45(gNeighbourTiles45, gZoom5FromZoom4);
 		Neighbours::SetCameraLimit(gCameraZooms, gCameraLimit);
+		Neighbours::SetZoom3Band(gNeighbourZoom3);
+		Neighbours::SetMemory(gNeighbourMemoryFloor, gNeighbourShownZoomOnly);
+		Neighbours::SetHazeStrength(gNeighbourHaze);
+		Neighbours::SetTextures(gNeighbourDxt, gAllCoresAssembly);
 		Neighbours::ConfigureMouse(gNeighbourClick, gNeighbourOverlay, &MakeGameStringForNeighbours, &OnNeighbourClicked);
 	}
 	if (later[0]) { Log("Changed in CityScope.ini, used only from the next start of the game: %s.", later); }
@@ -4755,7 +5018,7 @@ static void InstallPatches()
 	if (!gGameStringsOk) { Log("Game string functions not found: the region traversal will be refused."); }
 	gReady = true;
 	Log("CityScope ready%s.", gTerrainFixInstalled ? " (terrain fix included)" : "");
-	if (gNeighbours) { Neighbours::SetSharp(gNeighbourSharp); Neighbours::SetZoom45(gNeighbourTiles45, gZoom5FromZoom4); Neighbours::SetCameraLimit(gCameraZooms, gCameraLimit); Neighbours::ConfigureMouse(gNeighbourClick, gNeighbourOverlay, &MakeGameStringForNeighbours, &OnNeighbourClicked); gNeighboursReady = Neighbours::Install(); if (gNeighboursReady) { Log("Neighbors ready (zooms and view rotations that have a CityScope map)."); } if (gNeighboursReady) { Watchdog::Start(); } }
+	if (gNeighbours) { Neighbours::SetSharp(gNeighbourSharp); Neighbours::SetZoom45(gNeighbourTiles45, gZoom5FromZoom4); Neighbours::SetCameraLimit(gCameraZooms, gCameraLimit); Neighbours::SetZoom3Band(gNeighbourZoom3); Neighbours::SetMemory(gNeighbourMemoryFloor, gNeighbourShownZoomOnly); Neighbours::SetHazeStrength(gNeighbourHaze); Neighbours::SetTextures(gNeighbourDxt, gAllCoresAssembly); Neighbours::ConfigureMouse(gNeighbourClick, gNeighbourOverlay, &MakeGameStringForNeighbours, &OnNeighbourClicked); gNeighboursReady = Neighbours::Install(); if (gNeighboursReady) { Log("Neighbors ready (zooms and view rotations that have a CityScope map)."); } if (gNeighboursReady) { Watchdog::Start(); } }
 	Log("  Region view: CityScope button, or Ctrl+X \"CityScope\": the neighbors of the selected city, else the Scope of CityScope.ini;"
 		" Ctrl+X \"CityScope all\", \"CityScope full\" (whole region and its html maps), \"CityScope map\","
 		" \"CityScope thumbnails\" (every city opened and saved by the game: its region thumbnails redrawn).");
@@ -4876,8 +5139,18 @@ public:
 		Log("  region view button released. CityScope shut down.");
 		return true;
 	}
-	bool PostAppShutdown(void) override { Log("Game quitting: last step reached (CityScope has nothing left running)."); return true; }
-	bool PostSystemServiceShutdown(void) override { return true; }
+	bool PostAppShutdown(void) override
+	{
+		// 1.1.0: exit guard (SimCity 4 sometimes stays in the Task Manager after quitting, with or without plugins)
+		HANDLE guard = gExitGuardSec > 0 ? CreateThread(nullptr, 64 * 1024, &ExitGuardRun, nullptr, 0, nullptr) : nullptr;
+		if (guard) {
+			CloseHandle(guard);
+			Log("Game quitting: last step reached (CityScope has nothing left running but its exit guard, %d s).", gExitGuardSec);
+		}
+		else { Log("Game quitting: last step reached (CityScope has nothing left running)."); }
+		return true;
+	}
+	bool PostSystemServiceShutdown(void) override { Log("Game quitting: the game's services are shut down."); return true; }  // 1.1.0
 	bool AbortiveQuit(void) override { return true; }
 	bool OnInstall(void) override { return true; }
 
@@ -4902,6 +5175,7 @@ public:
 			gOccCounting = false;
 			gOccArmPending = false;
 			if (gTraversal == Traversal::Idle || gTraversal == Traversal::Finalizing) {
+				if (gViewState != 0) { SetViewState(0, "new city"); }  // 1.1.0: each city opens in full view
 				RememberPlayedCity(); ShowNeighbours();
 				gOccArmPending = true;  // counted from the end of the game's loading (next idles)
 			}
@@ -5042,11 +5316,13 @@ extern "C" __declspec(dllexport) cIGZCOMDirector* GZDllGetGZCOMDirector(void)
 	return static_cast<cIGZCOMDirector*>(sDirector);
 }
 
-extern "C" BOOL WINAPI DllMain(HMODULE module, DWORD reason, void*)
+extern "C" BOOL WINAPI DllMain(HMODULE module, DWORD reason, void* reserved)
 {
 	if (reason == DLL_PROCESS_ATTACH) {
 		gThisModule = module;
 		DisableThreadLibraryCalls(module);
 	}
+	// 1.1.0: the process ends normally (ExitProcess: Windows unloads the DLLs); not called when the process is killed
+	if (reason == 0 /* DLL_PROCESS_DETACH */ && reserved) { LogTry("Game quitting: Windows is unloading the DLLs (the process is ending normally).", 100); }
 	return 1;
 }

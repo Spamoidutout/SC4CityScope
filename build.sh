@@ -2,7 +2,7 @@
 # Cross-compiles CityScope for Windows x86 with clang-cl / lld-link, without the MSVC SDK or CRT.
 set -e
 cd "$(dirname "$0")"
-VERSION=${VERSION:-1.0.0}
+VERSION=${VERSION:-1.1.0}
 LLVM=${LLVM:-18}  # LLVM major version of clang-cl / lld-link / llvm-rc / llvm-dlltool (GitHub build: 20)
 OUT=build
 mkdir -p $OUT/obj $OUT/lib
@@ -17,7 +17,7 @@ python3 -I tools/embed_viewer.py viewer/viewer.html src/viewer_html.h
 python3 -I tools/embed_viewer.py dist/CityScope.ini src/default_ini.h kDefaultIni
 llvm-rc-$LLVM /FO $OUT/obj/version.res src/version.rc
 objs=""
-for f in main tiles layertile neighbours fingerprint confirm loading menu common hook rt watchdog; do
+for f in main tiles layertile neighbours dxt fingerprint confirm loading menu common hook rt watchdog; do
   clang-cl-$LLVM $CFLAGS /c src/$f.cpp /Fo$OUT/obj/$f.obj
   objs="$objs $OUT/obj/$f.obj"
 done

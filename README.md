@@ -1,4 +1,4 @@
-# CityScope 1.0.0
+# CityScope 1.1.0
 
 by **Spamoidutout** - https://community.simtropolis.com/profile/740965-spamoidutout/
 
@@ -21,7 +21,7 @@ Download the ZIP of the latest release (Releases, on the right of this page) and
 
 Every release ZIP is built by GitHub from this repository, on GitHub's own servers, and attested thanks to [sc4-dll-actions](https://github.com/memo33/sc4-dll-actions) by memo33. With the [GitHub CLI](https://cli.github.com/):
 
-    gh attestation verify CityScope-v1.0.0.zip --repo Spamoidutout/SC4CityScope \
+    gh attestation verify CityScope-v1.1.0.zip --repo Spamoidutout/SC4CityScope \
       --deny-self-hosted-runners --signer-repo memo33/sc4-dll-actions \
       --signer-digest a2b19afc2acfaf78bc23191c019955022725e514
 
@@ -57,5 +57,13 @@ GNU Lesser General Public License, version 2.1 or later. See `LICENSE.txt`. The 
 
 
 ## Changelog
+
+**1.1.0**:
+- The cities of the northern row of a region get their neighbors too.
+- A right click on the mayor button goes round three views: full view, haze (the neighbors paler and bluish, `NeighborHaze`) and CityScope off.
+- Far less memory for the neighbors: their textures compressed (DXT1 / DXT5: an eighth to a quarter of the memory), the empty parts of their pictures left out, up to 1 km beyond the city at zoom 3, no picture loaded while less than 400 MB is left to the game (`NeighborTextures`, `NeighborShownZoomOnly`, `NeighborDistanceZoom3`, `NeighborMemoryFloor`). The compression uses the computer's cores (`AllCores`).
+- From zoom 3 on, the camera is kept near the city.
+- "Save, photograph and go" works at night too: the city is saved, then photographed as the cities of a region are, by day.
+- Quitting: CityScope's windows are closed as the game closes its own. If the game still runs 8 s after its last shutdown step, CityScope notes in its log where it is stuck and ends it (`ExitGuard`).
 
 **1.0.0**: first release.

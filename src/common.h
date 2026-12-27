@@ -24,6 +24,9 @@ extern HMODULE gThisModule;
 // ---- log ----------------------------------------------------------------
 void LogOpen(const char* fileName);
 void Log(const char* format, ...);
+// 1.1.0: a fixed line, waiting at most waitMs for the log's lock (then written anyway): the exit guard and the DLL
+// unloading, where the thread holding the lock may be stopped for good
+void LogTry(const char* text, uint32_t waitMs);
 void LogHexBytes(const char* label, const void* address, size_t count);
 
 // ---- game version -------------------------------------------------------

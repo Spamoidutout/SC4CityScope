@@ -1,4 +1,4 @@
-﻿CityScope 1.0.0
+﻿CityScope 1.1.0
 ===============
 
 CityScope shows the neighboring cities around the city you play, in high
@@ -78,12 +78,34 @@ Getting started
      can use), that city keeps the game's own loading; CityScope.log says
      so, and gives the game's memory peaks at the end of each render.
   2. Play the city: its neighbors are around it (in the default view rotation;
-     see "The four view rotations" for the others). At zooms 4 and 5 the camera
-     is kept near the city, so that you never see past the pictures.
+     see "The four view rotations" for the others). From zoom 3 on, the camera
+     is kept near the city, so that you never see past the pictures (at zoom 3
+     the neighbors are shown up to 1 km beyond the edge of your city).
   3. Later, the same right click only redoes the cities that changed.
 
 Without a city selected, the right click works on the "Scope" of the ini (the
 neighbors of the last city played, by default).
+
+
+In a city: three views, and the memory
+--------------------------------------
+A right click on the mayor button switches between three views, in turn:
+  - full view: the neighbors as photographed;
+  - haze: the neighbors paler and bluish, to tell your city from them
+    (NeighborHaze in CityScope.ini sets its strength);
+  - CityScope off: the plain game (neighbors hidden, camera free).
+Each city opens in full view. Switching to or from the haze loads the pictures
+again (a few seconds).
+SimCity 4 is a 32-bit game: it crashes when it runs out of memory, whatever
+your computer has. To spare it, the neighbors are kept up to 1 km beyond your
+city at zoom 3, their textures are compressed when the graphics driver takes
+them (an eighth of the memory), the empty parts of their pictures are left out,
+and no picture is loaded while less than 400 MB is left to the game
+(CityScope.log says what was left out). Every zoom is kept in memory, so
+changing zoom is instant; NeighborShownZoomOnly=1 keeps only the zoom on screen
+(less memory, a short wait when the view changes zoom). See
+NeighborShownZoomOnly, NeighborDistanceZoom3, NeighborTextures and
+NeighborMemoryFloor in CityScope.ini.
 
 
 The CityScope button and its menu
@@ -144,8 +166,10 @@ whole at zoom 5, at full resolution; the cities already up to date are skipped.
 viewer, choose Zoom 5.
 In the game nothing changes: the neighbors at zooms 5 and 6 still show the zoom
 4 pictures enlarged (Zoom5FromZoom4), and a 5 in the setting "Zoom" is left
-out. Zoom 5 has 4 times the pixels of zoom 4: plan about 4 times its photo time
-and its disk space (tens of GB for a large region).
+out. "CityScope full 5" photographs zoom 5 only: for the neighbors in the game
+(zooms 1 to 4), use "CityScope full" (without a number) or the right click.
+Zoom 5 has 4 times the pixels of zoom 4: plan about 4 times its photo time and
+its disk space (tens of GB for a large region).
 
 
 The four view rotations (for the very patient)
@@ -221,8 +245,9 @@ Region view:
 In a city:
   CityScope                 photographs the open city only
   CityScope off / on        switches CityScope off and on at once, to compare
-                            with the plain game (not kept: on at each start)
-                            Same thing: right click on the mayor button.
+                            with the plain game (not kept: each city opens
+                            with CityScope on). The right click on the mayor
+                            button goes round full view, haze and off.
   CityScope z4 u 300        camera limit at zoom 4, up side, 300 pixels, for
                             cities of this size (sides l u r d or all; zooms
                             z4 z5 z6); written to CityScope.ini at once.
@@ -241,10 +266,10 @@ In a city, with the query tool: hover a neighbor to see its name, click it to
 go there. A window offers four choices:
   - Save and go: the city is saved, not photographed (the next CityScope
     traversal that covers it will).
-  - Save, photograph and go: the city is saved, and photographed again if
+  - Save, photograph and go: the city is saved, then photographed again if
     something was built or removed in it ("Going to ..." on the screen
-    meanwhile). Not when it is night in it (street lamps lit), nor while an
-    html map is being assembled (the window says so).
+    meanwhile). Not while an html map is being assembled (the window says
+    so).
   - Go without saving: the changes since the last save are lost (no photo).
   - Cancel (or Esc): you stay.
 
@@ -269,6 +294,10 @@ Known issues
     right click the CityScope button for those.
   - During a long save the log may say "Watchdog: the game has not responded",
     then that it responds again: that is not a freeze.
+  - SimCity 4 sometimes stays in the Task Manager after quitting, with or
+    without plugins. If it is still running 8 s after its last shutdown step,
+    CityScope notes in CityScope.log where it is stuck and ends it, as the Task
+    Manager would (ExitGuard in CityScope.ini; 0 = never).
   - A city changed after "CityScope full" or "CityScope map 4" is photographed
     again along its edge only at zoom 4: the zoom 4 html map shows a hole there
     until the next "CityScope full".
@@ -293,7 +322,7 @@ GitHub: https://github.com/Spamoidutout/SC4CityScope
 The release ZIP is built by GitHub itself from that source code, and attested
 thanks to sc4-dll-actions by memo33. To check that a ZIP you downloaded is
 exactly that build, use the GitHub command line (gh), all on one line:
-  gh attestation verify CityScope-v1.0.0.zip --repo Spamoidutout/SC4CityScope
+  gh attestation verify CityScope-v1.1.0.zip --repo Spamoidutout/SC4CityScope
   --deny-self-hosted-runners --signer-repo memo33/sc4-dll-actions
   --signer-digest a2b19afc2acfaf78bc23191c019955022725e514
 The attestations are also listed on

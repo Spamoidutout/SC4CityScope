@@ -2,6 +2,7 @@
 #include "confirm.h"
 #include "sc4_ifaces.h"
 #include "fixedstring.h"
+#include "watchdog.h"  // 1.1.0: the windows made, named by the exit guard
 
 inline void* operator new(size_t, void* where) noexcept { return where; }
 
@@ -24,6 +25,7 @@ const uint32_t kTextColour = 0xFF3F4967;
 
 // cIGZWin
 const int kGetParentWin = 11, kChildAdd = 14, kChildRemove = 15, kPullToFront = 23, kGetChildFromID = 34;
+const int kChildDestroy = 17;  // 1.1.0: see menu.cpp (ChildRemove only moves the box to another parent)
 const int kGetW = 41, kGetH = 42, kGetL = 43, kGetT = 44, kMoveTo = 56;
 const int kGetFlag = 67, kSetFlag = 68, kShow = 69, kHide = 70;
 // cIGZWinGen: AsIGZWin 3 ; cIGZWinText: SetCaption 4, SetTextColor(uint32) 10, SetBackgroundOpaque 16
@@ -115,6 +117,8 @@ bool Open(cIGZFrameWork* fw, cISC4App* app, const char* const lines[5], const ch
 	if (!ok) { return false; }
 	gGen = gen;
 	gWin = Call<void*>(gen, kAsIGZWin);
+	Watchdog::NoteWindow(gWin, "change of city window");
+	Watchdog::NoteWindow(gGen, "change of city window (its WinGen)");
 	void* p = Call<void*>(gWin, kGetParentWin);
 	if (p != parent) {
 		if (p) { Call<bool>(p, kChildRemove, gWin); }
@@ -152,7 +156,7 @@ void Close()
 	if (!gWin) { return; }
 	Call<bool>(gWin, kHide);
 	void* p = Call<void*>(gWin, kGetParentWin);
-	if (p) { Call<bool>(p, kChildRemove, gWin); }
+	if (p) { Call<bool>(p, kChildDestroy, gWin); }  // 1.1.0: closed as the game closes its windows
 	Call<uint32_t>(gGen, 2);
 	gGen = gWin = nullptr;
 	gPressed = gResult = 0;

@@ -85,6 +85,7 @@ void LogOpen(const char* fileName)
 extern "C" {
 	__declspec(dllimport) LONG WINAPI InterlockedExchange(volatile LONG*, LONG);
 	__declspec(dllimport) void WINAPI Sleep(DWORD);
+	__declspec(dllimport) DWORD WINAPI GetTickCount(void);
 }
 static volatile LONG sLogLock = 0;  // Log is also called from the map assembly threads
 
@@ -109,6 +110,25 @@ void Log(const char* format, ...)
 	WriteFile(sLogFile, line, static_cast<DWORD>(n), &written, nullptr);
 	FlushFileBuffers(sLogFile); // keep the log complete even if the game crashes right after
 	InterlockedExchange(&sLogLock, 0);
+}
+
+void LogTry(const char* text, uint32_t waitMs)
+{
+	if (sLogFile == INVALID_HANDLE_VALUE) { return; }
+	const DWORD start = GetTickCount();
+	bool locked = false;
+	while (!(locked = InterlockedExchange(&sLogLock, 1) == 0) && GetTickCount() - start < waitMs) { Sleep(1); }
+	char line[1100];
+	SYSTEMTIME_ t;
+	GetLocalTime(&t);
+	int n = wsprintfA(line, "%02u:%02u:%02u.%03u  ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+	for (const char* p = text; *p && n < 1090; ++p) { line[n++] = *p; }
+	line[n++] = '\r';
+	line[n++] = '\n';
+	DWORD written = 0;
+	WriteFile(sLogFile, line, static_cast<DWORD>(n), &written, nullptr);
+	FlushFileBuffers(sLogFile);
+	if (locked) { InterlockedExchange(&sLogLock, 0); }
 }
 
 void LogHexBytes(const char* label, const void* address, size_t count)

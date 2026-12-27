@@ -4,6 +4,8 @@
 #include "hook.h"
 #include "watchdog.h"
 #include "sc4_ifaces.h"
+#include "dxt.h"
+#include "tiles.h"
 
 extern "C" {
 	void CS_FreeImage(void* p);
@@ -15,6 +17,9 @@ extern "C" {
 	__declspec(dllimport) BOOL WINAPI FindNextFileA(HANDLE, NB_FIND_DATA*);
 	__declspec(dllimport) BOOL WINAPI FindClose(HANDLE);
 	__declspec(dllimport) DWORD WINAPI GetTickCount(void);
+	__declspec(dllimport) HANDLE WINAPI CreateThread(void*, size_t, DWORD(WINAPI*)(void*), void*, DWORD, DWORD*);
+	__declspec(dllimport) DWORD WINAPI WaitForMultipleObjects(DWORD, const HANDLE*, BOOL, DWORD);
+	__declspec(dllimport) DWORD WINAPI ResumeThread(HANDLE);
 }
 
 inline void* operator new(size_t, void* where) noexcept { return where; }
@@ -54,6 +59,14 @@ const uint32_t kRendererCamera3D = 0x88;       // the 3D view's camera: Set3DCam
 const uintptr_t kCameraProjection = 0x7FFEF0;  // thiscall(camera) -> const float[16] (camera + 0x9C, rebuilt if stale)
 const int kDriverSlotMatrixMode = 40;          // cIGZGDriver +0xA0 (0 model-view, 1 projection)
 const int kDriverSlotLoadMatrix = 41;          // cIGZGDriver +0xA4 (OpenGL column-major)
+// 1.1.0: compressed textures, through the driver itself (the game's buffer-to-texture function makes 32-bit ones):
+// CreateTexture(internal format, width, height, levels, hints) +0xF0 (internal formats: 4 RGBA8, 5 DXT1, 7 DXT5), then
+// LoadTextureLevel(texture, level, x, y, width, height, format, type, row length, data) +0xF4 (formats: 8 DXT1 with
+// alpha, 10 DXT5; type 1 unsigned bytes), GetError +0xC8 (returns and clears), GetVideoModeInfo(sGDMode&) +0x100
+// (0x34 bytes: +0x2C "DXT textures"). The game's DirectX driver (vtable 0xAC4660) copies a whole compressed level at
+// once (x = y = 0); its OpenGL driver (0xAC36D0) calls glCompressedTexImage2D, only there with the S3TC extension.
+const int kDriverSlotGetError = 50, kDriverSlotCreateTexture = 60, kDriverSlotLoadTextureLevel = 61, kDriverSlotModeInfo = 64;
+const uintptr_t kGameDirectXDriverVtable = 0xAC4660, kGameOpenGLDriverVtable = 0xAC36D0;
 
 // Hover and click on the neighbours with the query tool (cSC4ViewInputControlQuery, vtable 0xA90A88).
 const uintptr_t kQueryVtable = 0xA90A88;
@@ -85,6 +98,11 @@ typedef void (__thiscall* SetColorFn)(void* ctx, const float* rgb);
 typedef const float* (__thiscall* CameraProjectionFn)(void* camera);
 typedef void (__thiscall* DriverMatrixModeFn)(void* driver, uint32_t mode);
 typedef void (__thiscall* DriverLoadMatrixFn)(void* driver, const float* m);
+typedef uint32_t (__thiscall* DriverGetErrorFn)(void* driver);
+typedef intptr_t (__thiscall* DriverCreateTextureFn)(void* driver, uint32_t format, uint32_t width, uint32_t height, uint32_t levels, uint32_t hints);
+typedef void (__thiscall* DriverLoadLevelFn)(void* driver, uint32_t texture, int32_t level, int32_t x, int32_t y, int32_t width, int32_t height,
+	uint32_t format, uint32_t type, uint32_t rowLength, const void* data);
+typedef void (__thiscall* DriverModeInfoFn)(void* driver, void* mode);
 typedef bool (__thiscall* QueryMouseFn)(void* control, int32_t x, int32_t z, uint32_t keys);
 typedef bool (__thiscall* QueryExitFn)(void* control);
 typedef void* (__thiscall* GetCameraFn)(void* renderer);
@@ -94,19 +112,24 @@ typedef bool (__thiscall* SetCursorTextFn)(void* view, uint32_t id, uint32_t pri
 typedef bool (__thiscall* ClearCursorTextFn)(void* view, uint32_t id);
 
 const int32_t kTile = 512;
-const int32_t kMaxQuads = 4096;
+const int32_t kMaxQuads = 16384;  // 1.1.0: pieces of 512, 256 and 128 px
 
 struct Vertex { float x, y, z, u, v; };
+// 1.1.0: the formats of the pictures waiting for their texture
+enum PieceFormat : uint8_t { kPiece32 = 0, kPieceDxt1 = 1, kPieceDxt5 = 2 };
 struct Quad
 {
 	Vertex v[4];
 	uint32_t texture;
-	uint32_t* argb;  // pixels waiting for their texture (created at the first draw)
+	uint8_t* data;   // picture waiting for its texture (created at the first draw): 0xAARRGGBB pixels or DXT blocks
+	uint8_t format;  // PieceFormat
+	bool hitFull;    // 1.1.0: opaque everywhere (no mask)
 	bool front;
+	bool upscaled;   // photographed at a lower resolution: enlarged by the card (smooth filtering kept)
+	int32_t size;    // 1.1.0: side of the texture: 512, 256 or 128 px
 	int32_t zoom;    // zoom index of the map it comes from (1 = zoom 2, 2 = zoom 3)
 	int32_t target;  // index in gTargets (the neighbour it shows)
-	uint8_t* hit;    // 1 bit per pixel: opaque (for the mouse), 512 x 512
-	bool upscaled;   // photographed at a lower resolution: enlarged by the card (smooth filtering kept)
+	uint8_t* hit;    // opaque texels, for the mouse (see MakeHitMask), nullptr if none or hitFull
 };
 
 // Neighbours shown (for the mouse): position and name.
@@ -137,6 +160,62 @@ bool gLoadingUpscaled = false;  // quads being made come from a layer at a lower
 bool gSharp = true;             // 0.9.13: full-resolution pictures drawn texel for texel (nearest), not smoothed
 int32_t gTiles45 = 1;           // 0.9.14: zoom 4 map: tiles of 512 px kept beyond the open city's outline (0 = all)
 bool gZoom5 = true;             // 0.9.14: the zoom 5 view shows the zoom 4 quads (same pitch, twice the scale), nearest
+// 1.1.0 (memory: large neighbours, 4K screens): zoom 3 (index 2) cut at gBand3 city tiles beyond the open city, the camera
+// held so that the screen never shows past it (0 = whole neighbours, camera free); no picture loaded below gMemFloorMB of
+// free address space; only the zoom on screen kept in memory (gShownOnly); the "haze" view (right click on the button)
+int32_t gBand3 = 64;
+int32_t gMemFloorMB = 400;
+bool gShownOnly = true;
+int32_t gHaze = 50;             // strength 0-100
+bool gHazeOn = false;           // the pictures are (being) loaded with the haze
+uint32_t gLoadedZooms = 0;      // zoom indices of gRotation whose pictures are loaded
+int32_t gMemSkipped = 0;        // neighbours (or parts of them) left out for memory, in the map being loaded
+// 1.1.0: DXT textures (an eighth of the memory, a quarter with DXT5) unless NeighborTextures=full; the empty parts of the
+// cells left out; the address space measured around each zoom loaded (log)
+bool gDxtWanted = true;
+int32_t gDxtState = 0;          // for gDxtDriver: 0 not asked yet, 1 DXT textures, -1 32-bit ones (not offered or refused)
+void* gDxtDriver = nullptr;
+int32_t gCompressThreads = 1;   // threads compressing a piece (1.1.0: the cores usable during the load of a zoom, 4 at most)
+bool gLendCores = true;         // 1.1.0: AllCores=1: the computer's cores lent for the compression (game threads kept on theirs)
+bool gCoresLent = false;        // 1.1.0: during the load of the zoom being loaded
+struct PieceStats { int32_t cells, partial, emptyBlocks, pieces[3], dxt1, dxt5, fadedTexels; uint32_t dataBytes, maskBytes; int64_t ticks; };
+PieceStats gPieces;             // of the zoom being loaded
+struct Measure { bool active; int32_t zoom, textures; uint32_t texturesKB, dataKB; };
+Measure gMeasure[6];            // per zoom index: loaded, its textures not all made yet: the address space they take
+
+uint32_t FreeAddressMB()  // address space left to the game (32-bit process)
+{
+	MEMORYSTATUS ms;
+	ms.dwLength = sizeof(ms);
+	GlobalMemoryStatus(&ms);
+	return static_cast<uint32_t>(ms.dwAvailVirtual >> 20);
+}
+bool MemoryLow() { return gMemFloorMB > 0 && FreeAddressMB() < static_cast<uint32_t>(gMemFloorMB); }
+uint32_t FreeAddressKB()
+{
+	MEMORYSTATUS ms;
+	ms.dwLength = sizeof(ms);
+	GlobalMemoryStatus(&ms);
+	return static_cast<uint32_t>(ms.dwAvailVirtual >> 10);
+}
+
+// 1.1.0: the haze (0xAARRGGBB, opaque pixels): s = gHaze / 100; the saturation reduced by 0.6 s, then 0.3 s of the way
+// to a pale blue grey (200, 210, 224). Strength 50: 30 % less saturation, 15 % of haze.
+int32_t MixChannel(int32_t a, int32_t b, int32_t f) { const int32_t d = (b - a) * f; return a + (d >= 0 ? (d + 128) >> 8 : -((-d + 128) >> 8)); }
+void ApplyHaze(uint32_t* px, int32_t count)
+{
+	const int32_t d = (gHaze * 1536 + 500) / 1000, h = (gHaze * 768 + 500) / 1000;  // 0.6 s and 0.3 s, in 1/256
+	for (int32_t i = 0; i < count; ++i) {
+		const uint32_t c = px[i];
+		if (!(c >> 24)) { continue; }
+		int32_t r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, b = c & 0xFF;
+		const int32_t l = (77 * r + 150 * g + 29 * b + 128) >> 8;
+		r = MixChannel(MixChannel(r, l, d), 200, h);
+		g = MixChannel(MixChannel(g, l, d), 210, h);
+		b = MixChannel(MixChannel(b, l, d), 224, h);
+		px[i] = (c & 0xFF000000u) | (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
+	}
+}
 
 // Zoom index whose quads a view at zoom index `view` shows: its own, or zoom 4's for zoom 5.
 int32_t ShownZoom(int32_t view) { return ((view == 4 || view == 5) && gZoom5) ? 3 : view; }  // 0.9.18: zoom 6 too
@@ -147,6 +226,7 @@ uint32_t gRotationsWithMaps = 1;
 // test19: the view turned: the zoom on screen loaded at once, the other zooms of the rotation one per idle afterwards
 uint32_t gPendingZooms = 0;      // zoom indices of gRotation still to load
 bool gRotationLoading = false;   // OpenInternal called for that (log)
+char gReloadWhy[48] = "";        // 1.1.0: why the pictures are loaded again (log), e.g. " (haze on)"
 int32_t gRotationFrom = 0, gRotationTiles = 0;
 uint32_t gRotationStart = 0, gRotationMs = 0;
 bool RotationHeld(int32_t rotation) { return rotation >= 0 && rotation < 4 && ((gRotationsWithMaps >> rotation) & 1) != 0; }
@@ -310,17 +390,21 @@ void PixelToWorld(const Grid& g, float px, float py, Vertex& out)
 	out.z = (tz - g.originZ) * 16.0f + g.shiftZ;
 }
 
-// Textures overlap by one pixel: texture (ci, cj) holds the map pixels [ci * 511, ci * 511 + 511] (512 of them) and is
-// drawn from the centre of its first pixel to the centre of its last one. The graphics card then never samples outside
-// a texture (no wrapped or black texels at its edges), and two neighbouring textures meet exactly.
-const int32_t kStride = kTile - 1;
+// Cells overlap: cell (ci, cj) holds the map pixels [ci * 508, ci * 508 + 511] (512 of them) and is drawn from the centre
+// of its first pixel to the centre of pixel 508. The graphics card then never samples outside a texture (no wrapped or
+// black texels at its edges), and two neighbouring cells meet exactly. 1.1.0 (cut of the empty parts): a cell is drawn
+// whole, or in quarters of 256 px drawn over 254 pixels each (from pixel 0 and from pixel 254), or in blocks of 128 px
+// drawn over 127 pixels each (from 0, 127, 254 and 381): the same pixel always on the same spot whatever the piece.
+const int32_t kStride = kTile - 4;
+int32_t PieceSpan(int32_t size) { return size - size / 128; }  // pixels between the centres of a piece's first and last drawn texel
 
-void MakeQuad(const Grid& g, int32_t ci, int32_t cj, Quad& q)
+void MakeQuad(const Grid& g, int32_t ci, int32_t cj, int32_t ox, int32_t oy, int32_t size, Quad& q)
 {
 	const float centre = g.pixelOffset + 0.5f;  // continuous coordinate of the centre of pixel 0
-	const float x0 = static_cast<float>(ci * kStride) + centre, y0 = static_cast<float>(cj * kStride) + centre;
-	const float x1 = x0 + kStride, y1 = y0 + kStride;
-	const float t0 = 0.5f / kTile, t1 = (kTile - 0.5f) / kTile;
+	const float span = static_cast<float>(PieceSpan(size));
+	const float x0 = static_cast<float>(ci * kStride + ox) + centre, y0 = static_cast<float>(cj * kStride + oy) + centre;
+	const float x1 = x0 + span, y1 = y0 + span;
+	const float t0 = 0.5f / size, t1 = (span + 0.5f) / size;
 	// triangle strip, in the same order as the game's DrawTexturedViewportRectangle: (x0,y0) (x0,y1) (x1,y0) (x1,y1)
 	PixelToWorld(g, x0, y0, q.v[0]); q.v[0].u = t0; q.v[0].v = t0;
 	PixelToWorld(g, x0, y1, q.v[1]); q.v[1].u = t0; q.v[1].v = t1;
@@ -549,6 +633,20 @@ void MakeRing(Ring& r, const Grid& terrain, const City& open, float marginX, flo
 	if (r.polys == 0) { r.on = false; }
 }
 
+// 1.1.0: zoom 3: the cells within `limit` metres of the open city (its outline widened by `limit` on every side: a square
+// that holds the rounded band), in pixels of this picture.
+void MakeBandRing(Ring& r, const Grid& terrain, const City& open, float limit, float layerPerMapPixel)
+{
+	const float w = static_cast<float>(open.size) * 1024.0f;
+	const float cx[4] = { -limit, w + limit, w + limit, -limit }, cz[4] = { -limit, -limit, w + limit, w + limit };
+	for (int i = 0; i < 4; ++i) { WorldToPixel(terrain, cx[i], cz[i], r.qx[0][i], r.qy[0][i]); r.px[i] = r.qx[0][i]; r.py[i] = r.qy[0][i]; }
+	r.qn[0] = 4;
+	r.polys = 1;
+	r.marginX = r.marginY = 0;
+	r.safety = 16.0f * layerPerMapPixel;
+	r.on = true;
+}
+
 // Does the convex polygon (x, y, n) meet the rectangle [x0, x1] x [y0, y1]? (separating axes)
 bool ConvexMeetsRect(const float* x, const float* y, int32_t n, float x0, float y0, float x1, float y1)
 {
@@ -610,6 +708,222 @@ bool RingKeeps(const Ring& r, float x0, float y0, float x1, float y1)
 	return true;
 }
 
+// Does the whole neighbour lie within `limit` metres of the open city? (then it is shown whole)
+bool FitsInBand(const City& c, const City& open, float limit)
+{
+	const int32_t ox0 = open.x * 1024, ox1 = (open.x + open.size) * 1024, oz0 = open.z * 1024, oz1 = (open.z + open.size) * 1024;
+	float far = 0;
+	for (int32_t corner = 0; corner < 4; ++corner) {
+		const int32_t px = (corner & 1) ? (c.x + c.size) * 1024 : c.x * 1024, pz = (corner & 2) ? (c.z + c.size) * 1024 : c.z * 1024;
+		const float dx = static_cast<float>(px < ox0 ? ox0 - px : (px > ox1 ? px - ox1 : 0));
+		const float dz = static_cast<float>(pz < oz0 ? oz0 - pz : (pz > oz1 ? pz - oz1 : 0));
+		const float d = Sqrt(dx * dx + dz * dz);
+		if (d > far) { far = d; }
+	}
+	return far <= limit + 1.0f;
+}
+
+// ---- 1.1.0: pieces of a cell, compressed, and their masks for the mouse -------------------------------------------
+// Opaque texels of a piece (alpha >= 96, as the 1-bit mask of before), exactly, in less room: per row the runs of opaque
+// texels, or 1 bit per texel when the runs would take more. Header uint32: size | kind << 16 (0 runs, 1 bits). Runs:
+// uint16 first[size + 1] (each row's first pair), then the pairs [from, to). Bits: size * size / 8 bytes.
+uint8_t* MakeHitMask(const uint32_t* cell, int32_t ox, int32_t oy, int32_t size, bool* full, uint32_t* bytes)
+{
+	int32_t runs = 0, opaque = 0;
+	for (int32_t y = 0; y < size; ++y) {
+		const uint32_t* row = cell + (oy + y) * kTile + ox;
+		bool in = false;
+		for (int32_t x = 0; x < size; ++x) {
+			const bool o = (row[x] >> 24) >= 96;
+			if (o) { ++opaque; if (!in) { ++runs; } }
+			in = o;
+		}
+	}
+	*bytes = 0;
+	*full = opaque == size * size;
+	if (*full) { return nullptr; }
+	const uint32_t runBytes = 4 + static_cast<uint32_t>(size + 1) * 2 + static_cast<uint32_t>(runs) * 4;
+	const uint32_t bitBytes = 4 + static_cast<uint32_t>(size * size / 8);
+	const bool useBits = runBytes > bitBytes;
+	uint8_t* m = static_cast<uint8_t*>(MemAlloc(useBits ? bitBytes : runBytes));
+	if (!m) { return nullptr; }
+	*bytes = useBits ? bitBytes : runBytes;
+	*reinterpret_cast<uint32_t*>(m) = static_cast<uint32_t>(size) | (useBits ? 0x10000u : 0u);
+	if (useBits) {
+		uint8_t* bits = m + 4;
+		memset(bits, 0, static_cast<size_t>(size * size / 8));
+		for (int32_t y = 0; y < size; ++y) {
+			const uint32_t* row = cell + (oy + y) * kTile + ox;
+			for (int32_t x = 0; x < size; ++x) {
+				if ((row[x] >> 24) >= 96) { const int32_t k = y * size + x; bits[k >> 3] |= static_cast<uint8_t>(1u << (k & 7)); }
+			}
+		}
+		return m;
+	}
+	uint16_t* first = reinterpret_cast<uint16_t*>(m + 4);
+	uint16_t* pairs = first + size + 1;
+	int32_t n = 0;
+	for (int32_t y = 0; y < size; ++y) {
+		first[y] = static_cast<uint16_t>(n);
+		const uint32_t* row = cell + (oy + y) * kTile + ox;
+		int32_t x = 0;
+		while (x < size) {
+			while (x < size && (row[x] >> 24) < 96) { ++x; }
+			if (x >= size) { break; }
+			const int32_t from = x;
+			while (x < size && (row[x] >> 24) >= 96) { ++x; }
+			pairs[2 * n] = static_cast<uint16_t>(from);
+			pairs[2 * n + 1] = static_cast<uint16_t>(x);
+			++n;
+		}
+	}
+	first[size] = static_cast<uint16_t>(n);
+	return m;
+}
+
+bool HitAt(const uint8_t* m, int32_t x, int32_t y)
+{
+	const uint32_t h = *reinterpret_cast<const uint32_t*>(m);
+	const int32_t size = static_cast<int32_t>(h & 0xFFFF);
+	if (x < 0 || y < 0 || x >= size || y >= size) { return false; }
+	if (h & 0x10000u) { const int32_t k = y * size + x; return ((m[4 + (k >> 3)] >> (k & 7)) & 1) != 0; }
+	const uint16_t* first = reinterpret_cast<const uint16_t*>(m + 4);
+	const uint16_t* pairs = first + size + 1;
+	for (int32_t r = first[y]; r < first[y + 1]; ++r) {
+		if (x < pairs[2 * r]) { return false; }
+		if (x < pairs[2 * r + 1]) { return true; }
+	}
+	return false;
+}
+
+// A piece compressed by bands of block rows on several threads (the game waits for the neighbours anyway).
+struct CompressJob { const uint32_t* cell; int32_t ox, oy, size, row0, row1; bool dxt5; uint8_t* out; };
+DWORD WINAPI CompressRun(void* p)
+{
+	const CompressJob& j = *static_cast<const CompressJob*>(p);
+	if (j.row1 > j.row0) {
+		Dxt::Compress(j.cell, kTile, j.ox, j.oy + j.row0, j.size, j.row1 - j.row0, j.dxt5,
+			j.out + static_cast<uint32_t>(j.row0 / 4) * static_cast<uint32_t>(j.size / 4) * (j.dxt5 ? 16u : 8u));
+	}
+	return 0;
+}
+
+void CompressPiece(const uint32_t* cell, int32_t ox, int32_t oy, int32_t size, bool dxt5, uint8_t* out)
+{
+	const int32_t threads = size >= 256 ? gCompressThreads : 1;
+	Dxt::Init();
+	CompressJob jobs[4];
+	const int32_t band = ((size / 4 + threads - 1) / threads) * 4;
+	for (int32_t i = 0; i < threads; ++i) {
+		jobs[i].cell = cell; jobs[i].ox = ox; jobs[i].oy = oy; jobs[i].size = size; jobs[i].dxt5 = dxt5; jobs[i].out = out;
+		jobs[i].row0 = i * band < size ? i * band : size;
+		jobs[i].row1 = (i + 1) * band < size ? (i + 1) * band : size;
+	}
+	HANDLE handles[4];
+	DWORD started = 0;
+	DWORD ids[4];
+	for (int32_t i = 1; i < threads; ++i) {	// 1.1.0: declared ours before they run (the lent cores are for them)
+		DWORD id = 0;
+		HANDLE h = CreateThread(nullptr, 64 * 1024, &CompressRun, &jobs[i], 0x4 /* CREATE_SUSPENDED */, &id);
+		if (h) { Tiles::AddOurThread(id); ResumeThread(h); ids[started] = id; handles[started++] = h; } else { CompressRun(&jobs[i]); }
+	}
+	CompressRun(&jobs[0]);
+	if (started) { WaitForMultipleObjects(started, handles, 1, 0xFFFFFFFF); }
+	for (DWORD i = 0; i < started; ++i) { CloseHandle(handles[i]); Tiles::RemoveOurThread(ids[i]); }
+}
+
+// One piece of a cell as a quad: its picture (32-bit or compressed) and its mask. False when out of room.
+bool AddPiece(const Grid& g, int32_t ci, int32_t cj, const uint32_t* cell, int32_t ox, int32_t oy, int32_t size, bool front, int32_t zoom, int32_t target)
+{
+	if (gQuadCount >= kMaxQuads) { return false; }
+	// DXT1 (alpha on 1 bit) where the picture is drawn texel for texel; DXT5 where the card may smooth it (the colours
+	// spread into the transparent texels then count)
+	const uint8_t format = (!gDxtWanted || gDxtState < 0) ? kPiece32 : ((gSharp && !gLoadingUpscaled) ? kPieceDxt1 : kPieceDxt5);
+	const uint32_t bytes = format == kPiece32 ? static_cast<uint32_t>(size * size * 4) : Dxt::Bytes(size, format == kPieceDxt5);
+	uint8_t* data = static_cast<uint8_t*>(MemAlloc(bytes));
+	if (!data) { return false; }
+	int64_t t0 = 0, t1 = 0;
+	QueryPerformanceCounter(&t0);
+	if (format == kPiece32) {
+		uint32_t* px = reinterpret_cast<uint32_t*>(data);
+		for (int32_t y = 0; y < size; ++y) { memcpy(px + y * size, cell + (oy + y) * kTile + ox, static_cast<size_t>(size) * 4); }
+	}
+	else {
+		CompressPiece(cell, ox, oy, size, format == kPieceDxt5, data);
+		if (format == kPieceDxt1) {	// texels half transparent (alpha 1 to 127): transparent in DXT1 (log)
+			for (int32_t y = 0; y < size; ++y) {
+				const uint32_t* row = cell + (oy + y) * kTile + ox;
+				for (int32_t x = 0; x < size; ++x) { const uint32_t a = row[x] >> 24; if (a > 0 && a < 128) { ++gPieces.fadedTexels; } }
+			}
+		}
+	}
+	QueryPerformanceCounter(&t1);
+	gPieces.ticks += t1 - t0;
+	bool full = false;
+	uint32_t maskBytes = 0;
+	uint8_t* hit = MakeHitMask(cell, ox, oy, size, &full, &maskBytes);
+	Quad& q = gQuads[gQuadCount++];
+	memset(&q, 0, sizeof(q));
+	MakeQuad(g, ci, cj, ox, oy, size, q);
+	q.data = data;
+	q.format = format;
+	q.size = size;
+	q.hit = hit;
+	q.hitFull = full;
+	q.front = front;
+	q.zoom = zoom;
+	q.target = target;
+	q.upscaled = gLoadingUpscaled;
+	gPieces.pieces[size == kTile ? 0 : (size == 256 ? 1 : 2)]++;
+	if (format == kPieceDxt1) { ++gPieces.dxt1; } else if (format == kPieceDxt5) { ++gPieces.dxt5; }
+	gPieces.dataBytes += bytes;
+	gPieces.maskBytes += maskBytes;
+	return true;
+}
+
+// A cell in pieces: whole if none of its 16 blocks of 128 px is empty; else its quarters of 256 px without an empty
+// block, and the non-empty blocks of the other quarters; the empty blocks left out. Returns the pieces made (-1: room).
+int32_t AddPieces(const Grid& g, int32_t ci, int32_t cj, const uint32_t* cell, bool front, int32_t zoom, int32_t target)
+{
+	bool used[4][4];
+	int32_t count = 0;
+	for (int32_t by = 0; by < 4; ++by) {
+		for (int32_t bx = 0; bx < 4; ++bx) {
+			bool any = false;	// a texel drawn there (block (bx, by) drawn over the pixels [127 b, 127 b + 127])
+			for (int32_t y = by * 127; y <= by * 127 + 127 && !any; ++y) {
+				const uint32_t* row = cell + y * kTile + bx * 127;
+				for (int32_t x = 0; x <= 127; ++x) { if (row[x] >> 24) { any = true; break; } }
+			}
+			used[by][bx] = any;
+			if (any) { ++count; }
+		}
+	}
+	++gPieces.cells;
+	gPieces.emptyBlocks += 16 - count;
+	if (count == 0) { return 0; }
+	if (count == 16) { return AddPiece(g, ci, cj, cell, 0, 0, kTile, front, zoom, target) ? 1 : -1; }
+	++gPieces.partial;
+	int32_t made = 0;
+	for (int32_t qy = 0; qy < 2; ++qy) {
+		for (int32_t qx = 0; qx < 2; ++qx) {
+			const int32_t n = used[2 * qy][2 * qx] + used[2 * qy][2 * qx + 1] + used[2 * qy + 1][2 * qx] + used[2 * qy + 1][2 * qx + 1];
+			if (n == 4) {
+				if (!AddPiece(g, ci, cj, cell, qx * 254, qy * 254, 256, front, zoom, target)) { return -1; }
+				++made;
+				continue;
+			}
+			for (int32_t by = 2 * qy; by < 2 * qy + 2; ++by) {
+				for (int32_t bx = 2 * qx; bx < 2 * qx + 2; ++bx) {
+					if (!used[by][bx]) { continue; }
+					if (!AddPiece(g, ci, cj, cell, bx * 127, by * 127, 128, front, zoom, target)) { return -1; }
+					++made;
+				}
+			}
+		}
+	}
+	return made;
+}
+
 // Texture cells of one neighbour. Its layer tiles are listed first (names only, no limit since 0.9.14) and read only
 // when a kept cell needs them: at zoom 4 the ring needs a fraction of them. *tilesRead / *tilesListed: for the log.
 int32_t LoadNeighbour(const char* mapFolder, const Grid& g, Band band, const Ring& ring, const City& c, const City& open, bool front,
@@ -622,23 +936,13 @@ int32_t LoadNeighbour(const char* mapFolder, const Grid& g, Band band, const Rin
 	band.frontX = static_cast<float>(((band.towardsX > 0 ? c.x + c.size : c.x) - open.x) * 1024);
 	band.frontZ = static_cast<float>(((band.towardsZ > 0 ? c.z + c.size : c.z) - open.z) * 1024);
 	// A neighbour that fits in the band is shown whole.
-	if (band.on) {
-		const int32_t ox0 = open.x * 1024, ox1 = (open.x + open.size) * 1024, oz0 = open.z * 1024, oz1 = (open.z + open.size) * 1024;
-		float far = 0;
-		for (int32_t corner = 0; corner < 4; ++corner) {
-			const int32_t px = (corner & 1) ? (c.x + c.size) * 1024 : c.x * 1024, pz = (corner & 2) ? (c.z + c.size) * 1024 : c.z * 1024;
-			const float dx = static_cast<float>(px < ox0 ? ox0 - px : (px > ox1 ? px - ox1 : 0));
-			const float dz = static_cast<float>(pz < oz0 ? oz0 - pz : (pz > oz1 ? pz - oz1 : 0));
-			const float d = Sqrt(dx * dx + dz * dz);
-			if (d > far) { far = d; }
-		}
-		if (far <= band.limit + 1.0f) { band.on = false; }
-	}
+	if (band.on && FitsInBand(c, open, band.limit)) { band.on = false; }
 	char dir[800], pattern[800];
 	wsprintfA(dir, "%slayers\\%d_%d\\", mapFolder, c.x, c.z);
 	StrCopy(pattern, sizeof(pattern), dir);
 	StrAppend(pattern, sizeof(pattern), "*");
-	int32_t cap = 512, count = 0, failed = 0;
+	int32_t cap = 512, count = 0, failed = 0, lowMemory = 0, memoryTick = 0;
+	bool lowMemoryNow = false;
 	int32_t* names = static_cast<int32_t*>(MemAlloc(sizeof(int32_t) * 2 * cap));
 	if (!names) { return 0; }
 	NB_FIND_DATA fd;
@@ -703,6 +1007,8 @@ int32_t LoadNeighbour(const char* mapFolder, const Grid& g, Band band, const Rin
 					}
 					if (!covered) { continue; }
 					if (gQuadCount >= kMaxQuads) { ++failed; continue; }
+					if ((++memoryTick & 3) == 1 && MemoryLow()) { lowMemoryNow = true; }  // 1.1.0: checked every 4 cells
+					if (lowMemoryNow) { ++lowMemory; continue; }
 					uint32_t* cell = static_cast<uint32_t*>(MemAlloc(sizeof(uint32_t) * kTile * kTile));
 					if (!cell) { ++failed; continue; }
 					bool any = false;
@@ -732,23 +1038,13 @@ int32_t LoadNeighbour(const char* mapFolder, const Grid& g, Band band, const Rin
 						for (int32_t k = 0; k < kTile * kTile && !any; ++k) { any = (cell[k] >> 24) != 0; }
 					}
 					if (!any) { MemFree(cell); continue; }
-					// opaque pixels, for the mouse (before the colours are spread into the transparent ones)
-					uint8_t* hit = static_cast<uint8_t*>(MemAlloc(kTile * kTile / 8));
-					if (hit) {
-						memset(hit, 0, kTile * kTile / 8);
-						for (int32_t k = 0; k < kTile * kTile; ++k) { if ((cell[k] >> 24) >= 96) { hit[k >> 3] |= static_cast<uint8_t>(1u << (k & 7)); } }
-					}
-					BleedColours(cell, mask);
-					Quad& q = gQuads[gQuadCount++];
-					memset(&q, 0, sizeof(q));
-					MakeQuad(g, ci, cj, q);
-					q.argb = cell;
-					q.front = front;
-					q.zoom = zoom;
-					q.target = target;
-					q.hit = hit;
-					q.upscaled = gLoadingUpscaled;
-					++made;
+					if (gHazeOn && gHaze > 0) { ApplyHaze(cell, kTile * kTile); }  // 1.1.0
+					BleedColours(cell, mask);  // the alpha stays: the masks for the mouse are made from it
+					// 1.1.0: the cell in pieces (the empty parts left out), compressed; the cell's pixels freed at once
+					const int32_t pieces = AddPieces(g, ci, cj, cell, front, zoom, target);
+					MemFree(cell);
+					if (pieces < 0) { ++failed; continue; }
+					made += pieces;
 				}
 			}
 			for (int32_t i = 0; i < gw * gh; ++i) { MemFree(grid[i]); }
@@ -759,11 +1055,15 @@ int32_t LoadNeighbour(const char* mapFolder, const Grid& g, Band band, const Rin
 	}
 	MemFree(names);
 	if (failed) { Log("  neighbor (%d, %d): %d unreadable tile(s) or too many textures", c.x, c.z, failed); }
+	if (lowMemory) {
+		++gMemSkipped;
+		Log("  neighbor (%d, %d): %d piece(s) left out, only %u MB of address space left (floor %d MB)", c.x, c.z, lowMemory, FreeAddressMB(), gMemFloorMB);
+	}
 	return made;
 }
 
 // ---- drawing -------------------------------------------------------------------------------------------------------
-uint32_t CreateTexture(void* gdriver, const uint32_t* argb)
+uint32_t CreateTexture(void* gdriver, const uint32_t* argb, int32_t size)
 {
 	void* factory = *reinterpret_cast<void**>(kBufferFactory);
 	if (!factory || !gdriver) { return 0; }
@@ -771,11 +1071,11 @@ uint32_t CreateTexture(void* gdriver, const uint32_t* argb)
 	typedef bool(__thiscall* CreateFn)(void*, cIGZBuffer**);
 	if (!(*reinterpret_cast<CreateFn* const*>(factory))[3](factory, &buffer) || !buffer) { return 0; }
 	uint32_t texture = 0;
-	if (buffer->Init(kTile, kTile, static_cast<cGZBufferColorType::eColorType>(9), 32) && buffer->Lock(0x8040)) {
+	if (buffer->Init(size, size, static_cast<cGZBufferColorType::eColorType>(9), 32) && buffer->Lock(0x8040)) {
 		uint8_t* bits = reinterpret_cast<uint8_t*>(buffer->GetColorSurfaceBits());
 		const uint32_t stride = buffer->GetColorSurfaceStride();
-		if (bits && stride >= kTile * 4) {
-			for (int32_t y = 0; y < kTile; ++y) { memcpy(bits + y * stride, argb + y * kTile, kTile * 4); }
+		if (bits && stride >= static_cast<uint32_t>(size) * 4) {
+			for (int32_t y = 0; y < size; ++y) { memcpy(bits + y * stride, argb + y * size, static_cast<size_t>(size) * 4); }
 		}
 		buffer->Unlock(0x8040);
 		if (bits && !GameFn<TextureFromBufferFn>(kTextureFromBuffer)(buffer, gdriver, &texture, 1, nullptr, nullptr, nullptr)) { texture = 0; }
@@ -803,6 +1103,64 @@ void DrawLayer(void* ctx, bool front)
 	const int32_t wd = Watchdog::Enter(Watchdog::kDraw);
 	DrawLayerBody(ctx, front);
 	Watchdog::Leave(wd);
+}
+
+// 1.1.0: may this driver make DXT textures? Asked once per driver: its mode says so (sGDMode +0x2C), or it is the
+// game's DirectX driver (which loads them whether or not its mode says so); every texture checked with GetError anyway.
+bool DxtUsable(void* gdriver)
+{
+	if (gdriver != gDxtDriver) { gDxtDriver = gdriver; gDxtState = 0; }
+	if (gDxtState != 0) { return gDxtState > 0; }
+	uint8_t mode[0x40];
+	memset(mode, 0, sizeof(mode));
+	VSlot<DriverModeInfoFn>(gdriver, kDriverSlotModeInfo)(gdriver, mode);
+	const bool offered = mode[0x2C] != 0;
+	const uintptr_t table = *reinterpret_cast<const uintptr_t*>(gdriver);
+	const bool gameDirectX = table == kGameDirectXDriverVtable;
+	gDxtState = (offered || gameDirectX) ? 1 : -1;
+	char name[80];
+	if (gameDirectX) { StrCopy(name, sizeof(name), "the game's DirectX driver"); }
+	else if (table == kGameOpenGLDriverVtable) { StrCopy(name, sizeof(name), "the game's OpenGL driver"); }
+	else { wsprintfA(name, "a driver of a plugin (table 0x%08X)", static_cast<uint32_t>(table)); }
+	Log("Neighbor textures: %s, DXT textures %s.", name, offered ? "offered: compressed textures" :
+		(gameDirectX ? "not announced, tried (that driver loads them)" : "not offered: 32-bit textures"));
+	return gDxtState > 0;
+}
+
+// A DXT texture made by the driver (0: refused, DXT textures given up for this driver).
+uint32_t CreateDxtTexture(void* gdriver, const Quad& q)
+{
+	const bool dxt5 = q.format == kPieceDxt5;
+	const uint32_t before = VSlot<DriverGetErrorFn>(gdriver, kDriverSlotGetError)(gdriver);  // an error left there: not ours
+	const intptr_t texture = VSlot<DriverCreateTextureFn>(gdriver, kDriverSlotCreateTexture)(gdriver, dxt5 ? 7u : 5u,
+		static_cast<uint32_t>(q.size), static_cast<uint32_t>(q.size), 1u, 2u);
+	if (texture != 0) {
+		VSlot<DriverLoadLevelFn>(gdriver, kDriverSlotLoadTextureLevel)(gdriver, static_cast<uint32_t>(texture), 0, 0, 0, q.size, q.size,
+			dxt5 ? 10u : 8u, 1u, 0u, q.data);
+	}
+	const uint32_t error = VSlot<DriverGetErrorFn>(gdriver, kDriverSlotGetError)(gdriver);
+	if (texture != 0 && error == 0) { return static_cast<uint32_t>(texture); }
+	if (texture != 0) { GameFn<TextureDeleteFn>(kTextureDelete)(gdriver, static_cast<uint32_t>(texture)); }
+	gDxtState = -1;
+	Log("Neighbor textures: the driver refused a %s texture of %d px (texture %d, error %u%s): 32-bit textures from now on.",
+		dxt5 ? "DXT5" : "DXT1", q.size, static_cast<int32_t>(texture), error, before ? ", after an error of its own" : "");
+	return 0;
+}
+
+// The texture of a piece: DXT if the driver takes them, else 32-bit (from the compressed picture if need be).
+uint32_t MakeTexture(void* gdriver, const Quad& q)
+{
+	if (q.format == kPiece32) { return CreateTexture(gdriver, reinterpret_cast<const uint32_t*>(q.data), q.size); }
+	if (DxtUsable(gdriver)) {
+		const uint32_t texture = CreateDxtTexture(gdriver, q);
+		if (texture) { return texture; }
+	}
+	uint32_t* px = static_cast<uint32_t*>(MemAlloc(static_cast<size_t>(q.size) * q.size * 4));
+	if (!px) { return 0; }
+	Dxt::Decompress(q.data, q.size, q.format == kPieceDxt5, px);
+	const uint32_t texture = CreateTexture(gdriver, px, q.size);
+	MemFree(px);
+	return texture;
 }
 
 // test21: the depth under the pictures in front of the city. They are drawn over the city without depth, so the depth
@@ -859,6 +1217,8 @@ template <typename Filter> void FarDepthUnder(void* ctx, int32_t zoom, Filter& u
 	}
 }
 
+bool HasMap(int32_t zoom);  // 1.1.0: a map of that zoom index in the rotation loaded
+
 void DrawLayerBody(void* ctx, bool front)
 {
 	if (gThumbnailDepth > 0 || !ctx || !gRenderer || gQuadCount == 0) { return; }
@@ -878,7 +1238,9 @@ void DrawLayerBody(void* ctx, bool front)
 		else if (rotation != gRotation) {
 			Log("Neighbors: view at zoom %d, rotation %d -> hidden (%s).", view + 1, rotation + 1, RotationHeld(rotation) ? "its pictures not loaded yet" : "no CityScope photos in this view rotation");
 		}
-		else if ((gPendingZooms >> zoom) & 1) { Log("Neighbors: view at zoom %d, rotation %d -> hidden (its pictures not loaded yet).", view + 1, rotation + 1); }
+		else if (((gPendingZooms >> zoom) & 1) || (gShownOnly && zoom >= 0 && zoom < 6 && !((gLoadedZooms >> zoom) & 1) && HasMap(zoom))) {
+			Log("Neighbors: view at zoom %d, rotation %d -> hidden (its pictures not loaded yet).", view + 1, rotation + 1);
+		}
 		else { Log("Neighbors: view at zoom %d -> hidden (no CityScope map at this zoom).", view + 1); }
 	}
 	if (rotation != gRotation) { return; }
@@ -889,16 +1251,39 @@ void DrawLayerBody(void* ctx, bool front)
 	void* gdriver = *reinterpret_cast<void**>(c + kCtxGDriver);
 	if (!gGDriver) { gGDriver = gdriver; }
 	int32_t count = 0, created = 0;
+	const uint32_t freeBefore = FreeAddressKB();
 	for (int32_t i = 0; i < gQuadCount; ++i) {
 		Quad& q = gQuads[i];
 		if (q.front != front || q.zoom != zoom) { continue; }
-		if (!q.texture && q.argb && gdriver == gGDriver) {
-			q.texture = CreateTexture(gdriver, q.argb);
+		if (!q.texture && q.data && gdriver == gGDriver) {
+			q.texture = MakeTexture(gdriver, q);
 			if (q.texture) { ++gTexturesCreated; ++created; } else { ++gTextureFailures; }
-			MemFree(q.argb);
-			q.argb = nullptr;
 		}
 		if (q.texture) { ++count; }
+	}
+	if (created) {	// 1.1.0: the address space the textures took (measured before their pictures are freed)
+		const uint32_t freeAfter = FreeAddressKB();
+		if (zoom >= 0 && zoom < 6 && gMeasure[zoom].active) {
+			gMeasure[zoom].textures += created;
+			gMeasure[zoom].texturesKB += freeBefore > freeAfter ? freeBefore - freeAfter : 0;
+		}
+	}
+	if (gdriver == gGDriver) {	// the pictures given to the driver (or refused by it) freed
+		for (int32_t i = 0; i < gQuadCount; ++i) {
+			Quad& q = gQuads[i];
+			if (q.front == front && q.zoom == zoom && q.data) { MemFree(q.data); q.data = nullptr; }
+		}
+	}
+	if (zoom >= 0 && zoom < 6 && gMeasure[zoom].active) {
+		bool waiting = false;
+		for (int32_t i = 0; i < gQuadCount && !waiting; ++i) { waiting = gQuads[i].zoom == zoom && gQuads[i].data != nullptr; }
+		if (!waiting) {
+			Measure& m = gMeasure[zoom];
+			m.active = false;
+			Log("Neighbors at zoom %d: %d texture(s) made, %u KB of address space taken by them, %u KB each (their pictures: %u KB, %s).",
+				zoom + 1, m.textures, m.texturesKB, m.textures ? m.texturesKB / static_cast<uint32_t>(m.textures) : 0u,
+				m.dataKB, (gDxtWanted && gDxtState > 0) ? "compressed" : "32-bit");
+		}
 	}
 	if (count == 0) { return; }
 
@@ -978,10 +1363,12 @@ void FreeQuadsOfZoom(int32_t zoom)
 		Quad& q = gQuads[i];
 		if (q.zoom != zoom) { if (kept != i) { gQuads[kept] = q; } ++kept; continue; }
 		if (q.texture && gGDriver) { GameFn<TextureDeleteFn>(kTextureDelete)(gGDriver, q.texture); }
-		MemFree(q.argb);
+		MemFree(q.data);
 		MemFree(q.hit);
 	}
 	gQuadCount = kept;
+	if (zoom >= 0 && zoom < 6) { gMeasure[zoom].active = false; }
+	gLoadedZooms &= ~(1u << zoom);
 }
 
 void FreeQuads()
@@ -989,16 +1376,18 @@ void FreeQuads()
 	for (int32_t i = 0; i < gQuadCount; ++i) {
 		Quad& q = gQuads[i];
 		if (q.texture && gGDriver) { GameFn<TextureDeleteFn>(kTextureDelete)(gGDriver, q.texture); }
-		MemFree(q.argb);
-		q.argb = nullptr;
+		MemFree(q.data);
+		q.data = nullptr;
 		MemFree(q.hit);
 		q.hit = nullptr;
 		q.texture = 0;
 	}
 	gQuadCount = 0;
+	for (int32_t z = 0; z < 6; ++z) { gMeasure[z].active = false; }
 	gTargetCount = 0;
 	gHover = -1;
 	gGDriver = nullptr;
+	gLoadedZooms = 0;
 }
 
 // ---- mouse (query tool) --------------------------------------------------------------------------------------------
@@ -1020,7 +1409,7 @@ bool ScreenToPlane(int32_t x, int32_t z, float plane, float& wx, float& wz)
 // Is the plane point (wx, wz) on an opaque pixel of the quad?
 bool QuadOpaqueAt(const Quad& q, float wx, float wz)
 {
-	if (!q.hit) { return false; }
+	if (!q.hit && !q.hitFull) { return false; }
 	const float e1x = q.v[2].x - q.v[0].x, e1z = q.v[2].z - q.v[0].z;  // along u
 	const float e2x = q.v[1].x - q.v[0].x, e2z = q.v[1].z - q.v[0].z;  // along v
 	const float det = e1x * e2z - e1z * e2x;
@@ -1028,9 +1417,9 @@ bool QuadOpaqueAt(const Quad& q, float wx, float wz)
 	const float dx = wx - q.v[0].x, dz = wz - q.v[0].z;
 	const float fu = (dx * e2z - dz * e2x) / det, fv = (e1x * dz - e1z * dx) / det;
 	if (fu < 0.0f || fu > 1.0f || fv < 0.0f || fv > 1.0f) { return false; }
-	const int32_t px = static_cast<int32_t>(fu * (kTile - 1) + 0.5f), py = static_cast<int32_t>(fv * (kTile - 1) + 0.5f);
-	const int32_t k = py * kTile + px;
-	return (q.hit[k >> 3] >> (k & 7)) & 1;
+	const float span = static_cast<float>(PieceSpan(q.size));
+	const int32_t px = static_cast<int32_t>(fu * span + 0.5f), py = static_cast<int32_t>(fv * span + 0.5f);
+	return q.hitFull || HitAt(q.hit, px, py);
 }
 
 // Neighbour drawn at the screen point: index in gTargets, -1 none, -2 the open city (its terrain is in front).
@@ -1177,6 +1566,11 @@ void ReloadZoom4Ring();
 void FreeQuadsOfZoom(int32_t zoom);
 struct SavedOpen { bool ok; Map maps[16]; int32_t mapCount; City open; City* cities; int32_t count; char choice[64]; int32_t altitude; bool halfPixel; int32_t distance, terrain; };
 SavedOpen gSaved = {};
+bool HasMap(int32_t zoom)
+{
+	for (int32_t m = 0; m < gSaved.mapCount; ++m) { if (gSaved.maps[m].rotation == gRotation && gSaved.maps[m].zoom - 1 == zoom) { return true; } }
+	return false;
+}
 const uintptr_t kCameraJumpTo = 0x7CD810;
 const uint8_t kJumpToPrologue[7] = { 0x57, 0x8B, 0xF9, 0x8B, 0x4C, 0x24, 0x08 };
 typedef bool (__thiscall* JumpToFn)(void* camera, const float* pos);
@@ -1295,25 +1689,39 @@ void StepInside(const float* x, const float* y, int32_t n, float& qx, float& qy,
 // on that axis, then shrunk until a place is found: the camera is never stuck. Returns the count (0: none).
 int32_t AllowedCentres(int32_t zoom, int32_t rotation, float* px, float* py, int32_t* fallbackOut = nullptr)
 {
-	float ox[4], oy[4];
-	CityOutline(zoom, rotation, ox, oy);
+	// 1.1.0: zoom 3 (index 2): the screen stays within the band of neighbours kept (gBand3 city tiles beyond the city,
+	// rounded corners, drawn here as a 12-point polygon inside it), instead of the outline widened by limits in pixels
+	const bool band = zoom == 2 && gBand3 > 0;
+	float ox[12], oy[12];
+	int32_t on = 4;
+	if (band) {
+		const Grid g = MakeGrid(zoom, 100, gCamOpen, gCamTerrain, false, rotation);
+		const float w = static_cast<float>(gCamOpen.size) * 1024.0f, r = static_cast<float>(gBand3) * 16.0f, k = r * 0.70710678f;
+		const float gx[12] = { -r, -k, 0, w, w + k, w + r, w + r, w + k, w, 0, -k, -r };
+		const float gz[12] = { 0, -k, -r, -r, -k, 0, w, w + k, w + r, w + r, w + k, w };
+		for (int i = 0; i < 12; ++i) { WorldToPixel(g, gx[i], gz[i], ox[i], oy[i]); }
+		on = 12;
+	}
+	else { CityOutline(zoom, rotation, ox, oy); }
 	const int32_t* lim = gCamLimit[zoom];
-	const float mL = static_cast<float>(lim[0]), mU = static_cast<float>(lim[1]), mR = static_cast<float>(lim[2]), mD = static_cast<float>(lim[3]);
+	const float mL = band ? 0.0f : static_cast<float>(lim[0]), mU = band ? 0.0f : static_cast<float>(lim[1]);
+	const float mR = band ? 0.0f : static_cast<float>(lim[2]), mD = band ? 0.0f : static_cast<float>(lim[3]);
 	float cx = 0, cy = 0, minX = ox[0], maxX = ox[0], minY = oy[0], maxY = oy[0];
-	for (int i = 0; i < 4; ++i) {
-		cx += ox[i] * 0.25f; cy += oy[i] * 0.25f;
+	for (int i = 0; i < on; ++i) {
+		cx += ox[i] / static_cast<float>(on); cy += oy[i] / static_cast<float>(on);
 		if (ox[i] < minX) { minX = ox[i]; } if (ox[i] > maxX) { maxX = ox[i]; }
 		if (oy[i] < minY) { minY = oy[i]; } if (oy[i] > maxY) { maxY = oy[i]; }
 	}
-	float hn[8][3];
-	for (int i = 0; i < 4; ++i) {
-		const int j = (i + 1) & 3;
+	float hn[16][3];
+	for (int i = 0; i < on; ++i) {
+		const int j = (i + 1) % on;
 		float nx = oy[j] - oy[i], ny = ox[i] - ox[j], d = nx * ox[i] + ny * oy[i];
 		if (nx * cx + ny * cy > d) { nx = -nx; ny = -ny; d = -d; }
 		hn[i][0] = nx; hn[i][1] = ny; hn[i][2] = d;
 	}
 	const float axes[4][3] = { { 1, 0, maxX }, { -1, 0, -minX }, { 0, 1, maxY }, { 0, -1, -minY } };
-	for (int i = 0; i < 4; ++i) { hn[4 + i][0] = axes[i][0]; hn[4 + i][1] = axes[i][1]; hn[4 + i][2] = axes[i][2]; }
+	for (int i = 0; i < 4; ++i) { hn[on + i][0] = axes[i][0]; hn[on + i][1] = axes[i][1]; hn[on + i][2] = axes[i][2]; }
+	const int32_t planes = on + 4;
 	float w = static_cast<float>(ScreenWidth()), h = static_cast<float>(ScreenHeight());
 	if (w < 0) { w = 0; }
 	if (h < 0) { h = 0; }
@@ -1322,7 +1730,7 @@ int32_t AllowedCentres(int32_t zoom, int32_t rotation, float* px, float* py, int
 		const float big = 1e6f;
 		ax[0] = cx - big; ay[0] = cy - big; ax[1] = cx + big; ay[1] = cy - big; ax[2] = cx + big; ay[2] = cy + big; ax[3] = cx - big; ay[3] = cy + big;
 		int32_t n = 4;
-		for (int i = 0; i < 8 && n >= 3; ++i) {
+		for (int i = 0; i < planes && n >= 3; ++i) {
 			const float nx = hn[i][0], ny = hn[i][1];
 			const float hLimits = (nx > 0 ? nx * mR : -nx * mL) + (ny > 0 ? ny * mD : -ny * mU);
 			const float hScreen = (nx < 0 ? -nx : nx) * w * 0.5f + (ny < 0 ? -ny : ny) * h * 0.5f;
@@ -1352,6 +1760,10 @@ void NoteFallback(int32_t zoom, int32_t fallback)
 {
 	if (fallback == 0 || zoom < 0 || zoom > 5 || gCamFallbackLogged[zoom]) { return; }
 	gCamFallbackLogged[zoom] = true;
+	if (zoom == 2 && gBand3 > 0) {
+		Log("Camera at zoom 3: the screen is larger than the neighbors kept (%d m beyond the city): it is kept centred on the city where it cannot fit.", gBand3 * 16);
+		return;
+	}
 	Log("Camera at zoom %d: with these limits the screen does not fit in the city (%d / %d / %d / %d px): it is kept centred on the city where it cannot fit.",
 		zoom + 1, gCamLimit[zoom][0], gCamLimit[zoom][1], gCamLimit[zoom][2], gCamLimit[zoom][3]);
 }
@@ -1481,7 +1893,7 @@ void ClipBody(uint8_t* camera, const float* from, const float* to, float* out)
 	if (!gOff && gCamCity && gThumbnailDepth == 0 && camera && camera == control && finite && out && camera[0x148] != 0
 		&& *reinterpret_cast<void* const*>(camera + 0x14C) != *reinterpret_cast<void* const*>(camera + 0x150)) {
 		const int32_t zoom = *reinterpret_cast<const int32_t*>(camera + 0x108), rotation = *reinterpret_cast<const int32_t*>(camera + 0x10C);
-		if (zoom >= 3 && zoom <= 5 && RotationHeld(rotation) && gCamOpen.size > 0) {	// test18: the rotations with maps
+		if ((zoom >= 3 || (zoom == 2 && (gCamZooms & (1u << 2)))) && zoom <= 5 && RotationHeld(rotation) && gCamOpen.size > 0) {	// test18: the rotations with maps; 1.1.0: zoom 3
 			CamStats& st = gCamStats[zoom];
 			++st.moves;
 			float unitsPerPixel = 0;
@@ -1549,7 +1961,7 @@ void SetZoom45(int32_t tiles, bool zoom5FromZoom4) { gTiles45 = tiles; gZoom5 = 
 void SetCameraLimit(uint32_t zoomIndexMask, const int32_t limits[3][3][4])
 {
 	// 0.9.24: also called by "CityScope reload": after Install, only if the camera detours were put at start-up
-	gCamZooms = (gInstalled && !gJumpToOriginal) ? 0u : (zoomIndexMask & 0x38u);
+	gCamZooms = (gInstalled && !gJumpToOriginal) ? 0u : ((zoomIndexMask & 0x38u) | (gBand3 > 0 ? 0x4u : 0u));
 	for (int z = 0; z < 3; ++z) {
 		for (int k = 0; k < 3; ++k) { for (int i = 0; i < 4; ++i) { gCamLimitBySize[z][k][i] = limits[z][k][i]; } }
 		for (int i = 0; i < 4; ++i) { gCamLimit[3 + z][i] = limits[z][1][i]; }
@@ -1557,6 +1969,39 @@ void SetCameraLimit(uint32_t zoomIndexMask, const int32_t limits[3][3][4])
 }
 
 int32_t OpenCitySize() { return gCamCity ? gCamOpen.size : 0; }
+
+// 1.1.0
+void SetZoom3Band(int32_t tiles)
+{
+	gBand3 = tiles > 0 ? tiles : 0;
+	if (gBand3 > 0 && !(gInstalled && !gJumpToOriginal)) { gCamZooms |= 1u << 2; }
+	else { gCamZooms &= ~(1u << 2); }
+}
+void SetMemory(int32_t floorMB, bool shownZoomOnly) { gMemFloorMB = floorMB > 0 ? floorMB : 0; gShownOnly = shownZoomOnly; }
+void SetHazeStrength(int32_t strength) { gHaze = strength < 0 ? 0 : (strength > 100 ? 100 : strength); }
+void SetTextures(bool dxt, bool allCores) { gDxtWanted = dxt; gLendCores = allCores; }
+bool SetHaze(bool on)
+{
+	if (gHazeOn == on) { return false; }
+	gHazeOn = on;
+	if (!gInstalled || !gSaved.ok || !gCamCity || !gRenderer) { return false; }  // the next city opens with it
+	// the pictures loaded again with (without) the haze: the zoom on screen first (if all zooms are kept: the others after)
+	if (gCursorView) { ShowCursorText(gCursorView, -1); }
+	FreeQuads();
+	gPendingZooms = 0;
+	for (int32_t m = 0; m < gSaved.mapCount; ++m) {
+		const int32_t z = gSaved.maps[m].zoom - 1;
+		if (gSaved.maps[m].rotation == gRotation && z >= 0 && z < 6) { gPendingZooms |= 1u << z; }
+	}
+	StrCopy(gReloadWhy, sizeof(gReloadWhy), on ? " (haze on)" : " (haze off)");
+	gRotationStart = GetTickCount();
+	gRotationMs = 0;
+	gRotationTiles = 0;
+	gLastZoomLogged = gLastRotationLogged = -100;
+	VSlot<RendererVoidFn>(gRenderer, kSlotForceFullRedraw)(gRenderer);
+	return true;
+}
+bool HazeOn() { return gHazeOn; }
 bool CameraHooked() { return gJumpToOriginal != nullptr; }
 bool MouseHooked() { return gQueryDown != nullptr; }
 
@@ -1656,8 +2101,9 @@ bool Install()
 		void* jump = nullptr;
 		if (same && InstallEntryHook(kCameraJumpTo, reinterpret_cast<void*>(&NB_JumpToDetour), &jump)) {
 			gJumpToOriginal = reinterpret_cast<JumpToFn>(jump);
-			Log("Camera: held near the city at zoom(s)%s%s%s (limits beyond the city outline, side by side).",
-				(gCamZooms & (1u << 3)) ? " 4" : "", (gCamZooms & (1u << 4)) ? " 5" : "", (gCamZooms & (1u << 5)) ? " 6" : "");
+			Log("Camera: held near the city at zoom(s)%s%s%s%s (limits beyond the city outline, side by side%s).", (gCamZooms & (1u << 2)) ? " 3" : "",
+				(gCamZooms & (1u << 3)) ? " 4" : "", (gCamZooms & (1u << 4)) ? " 5" : "", (gCamZooms & (1u << 5)) ? " 6" : "",
+				(gCamZooms & (1u << 2)) ? "; zoom 3: within the neighbors kept" : "");
 		}
 		else { Log("Camera: unexpected camera code (0x7CD810): not held."); gCamZooms = 0; }
 		bool sameClip = gCamZooms != 0;
@@ -1691,8 +2137,10 @@ void OpenInternal(const Map* maps, int32_t mapCount, const City& open, const Cit
 	const int32_t sizeIndex = SizeIndex(open.size);
 	for (int z = 0; z < 3; ++z) { for (int i = 0; i < 4; ++i) { gCamLimit[3 + z][i] = gCamLimitBySize[z][sizeIndex][i]; } }
 	if (gCamZooms) {
-		Log("Camera limits for this %s city (left / up / right / down px): zoom 4 %d / %d / %d / %d, zoom 5 %d / %d / %d / %d, zoom 6 %d / %d / %d / %d.",
-			kSizeNames[sizeIndex], gCamLimit[3][0], gCamLimit[3][1], gCamLimit[3][2], gCamLimit[3][3], gCamLimit[4][0], gCamLimit[4][1], gCamLimit[4][2],
+		char z3[64] = "";
+		if (gCamZooms & (1u << 2)) { wsprintfA(z3, "zoom 3 within the neighbors kept (%d m beyond the city), ", gBand3 * 16); }
+		Log("Camera limits for this %s city (left / up / right / down px): %szoom 4 %d / %d / %d / %d, zoom 5 %d / %d / %d / %d, zoom 6 %d / %d / %d / %d.",
+			kSizeNames[sizeIndex], z3, gCamLimit[3][0], gCamLimit[3][1], gCamLimit[3][2], gCamLimit[3][3], gCamLimit[4][0], gCamLimit[4][1], gCamLimit[4][2],
 			gCamLimit[4][3], gCamLimit[5][0], gCamLimit[5][1], gCamLimit[5][2], gCamLimit[5][3]);
 	}
 	}
@@ -1772,12 +2220,19 @@ void OpenInternal(const Map* maps, int32_t mapCount, const City& open, const Cit
 	}
 	int32_t backTiles = 0, frontTiles = 0;
 	if (reload) { FreeQuadsOfZoom(onlyZoom); }
+	// 1.1.0: only the zoom on screen at first (the others when the view changes zoom), if so set
+	int32_t shownNow = -1;
+	if (!reload && gShownOnly) {
+		const uint8_t* camera = *reinterpret_cast<uint8_t* const*>(static_cast<uint8_t*>(renderer) + kRendererCameraControl);
+		if (camera) { shownNow = ShownZoom(*reinterpret_cast<const int32_t*>(camera + 0x108)); }
+	}
 	float towardsC = 0, towardsS = 0;
 	YawCosSin(gRotation, towardsC, towardsS);  // the camera is towards (sin, cos) of the screen axis angle
 	for (int32_t m = 0; m < mapCount; ++m) {
 		const int32_t zoomIndex = maps[m].zoom - 1;
 		if (maps[m].rotation != gRotation) { continue; }  // test18: one rotation loaded at a time
 		if (reload && zoomIndex != onlyZoom) { continue; }
+		if (shownNow >= 0 && zoomIndex != shownNow) { continue; }  // 1.1.0
 		const Grid g = MakeGrid(zoomIndex, maps[m].resolution, open, altitude, halfPixel, gRotation);
 		if (zoomIndex >= 0 && zoomIndex < 5) { gZoomGrid[zoomIndex] = g; gZoomGridSet[zoomIndex] = true; }
 		Band band;
@@ -1792,6 +2247,8 @@ void OpenInternal(const Map* maps, int32_t mapCount, const City& open, const Cit
 		band.occH = regionH;
 		band.openX = open.x;
 		band.openZ = open.z;
+		const bool band3 = zoomIndex == 2 && gBand3 > 0;  // 1.1.0: zoom 3 cut at gBand3 city tiles (unless NeighborDistance is shorter)
+		if (band3 && (!band.on || distance > gBand3)) { band.on = true; band.limit = static_cast<float>(gBand3) * 16.0f; }
 		int32_t mapBack = 0, mapFront = 0, mapRead = 0, mapListed = 0;
 		// zoom 4 (and 5): only the tiles near the open city. Fixed: N tiles of 512 px. Auto (0.9.15): what the screen can
 		// show with the camera held (centre at most (50 - K) % of the screen beyond the outline, plus half a screen),
@@ -1818,8 +2275,33 @@ void OpenInternal(const Map* maps, int32_t mapCount, const City& open, const Cit
 		const bool ring45 = ringX > 0 && ringY > 0;
 		static Ring ringStorage;  // large: not on the stack
 		Ring* const ring = &ringStorage;
-		for (int32_t k = 0; k < chosenCount; ++k) {
+		// 1.1.0: the neighbours sharing a side with the open city first (if memory runs short, a corner one is left out);
+		// their quads are put back in drawing order afterwards
+		int32_t order[16], orderCount = 0;
+		for (int32_t pass = 0; pass < 2; ++pass) {
+			for (int32_t k = 0; k < chosenCount; ++k) { if ((SharedEdge(open, cities[chosen[k]]) > 0) == (pass == 0)) { order[orderCount++] = k; } }
+		}
+		const int32_t quadStart = gQuadCount;
+		gMemSkipped = 0;
+		memset(&gPieces, 0, sizeof(gPieces));  // 1.1.0
+		const uint32_t freeBeforeKB = FreeAddressKB();
+		// 1.1.0: the computer's cores lent for the compression while this zoom loads (the game's threads kept on its own)
+		gCompressThreads = 1;
+		gCoresLent = false;
+		if (gDxtWanted && gDxtState >= 0) {
+			const int32_t cores = Tiles::LendCoresBegin(gLendCores);
+			gCoresLent = Tiles::LendingCores();
+			gCompressThreads = cores > 4 ? 4 : cores;
+		}
+		for (int32_t o = 0; o < orderCount; ++o) {
+			if (o > 0 && gCoresLent) { Tiles::LendCoresKeep(); }  // threads the game made meanwhile back on its cores
+			const int32_t k = order[o];
 			const City& c = cities[chosen[k]];
+			if (MemoryLow()) {
+				++gMemSkipped;
+				Log("  zoom %d%s: neighbor (%d, %d) not loaded, only %u MB of address space left (floor %d MB).", maps[m].zoom, rotationText, c.x, c.z, FreeAddressMB(), gMemFloorMB);
+				continue;
+			}
 			const bool front = InFront(open, c);
 			// a layer photographed at a lower resolution: laid on its own pixel grid, the card stretches it
 			const int32_t res = LayerResolution(maps[m].folder, c, maps[m].resolution);
@@ -1827,14 +2309,16 @@ void OpenInternal(const Map* maps, int32_t mapCount, const City& open, const Cit
 			gLoadingUpscaled = res < maps[m].resolution;
 			const float layerScale = static_cast<float>(res) / static_cast<float>(maps[m].resolution);
 			if (res == maps[m].resolution) {
-				MakeRing(*ring, band.g, open, ring45 ? ringX : 0, ring45 ? ringY : 0, layerScale, autoRing);
+				if (band3 && !FitsInBand(c, open, band.limit)) { MakeBandRing(*ring, band.g, open, band.limit, layerScale); }
+				else { MakeRing(*ring, band.g, open, ring45 ? ringX : 0, ring45 ? ringY : 0, layerScale, autoRing); }
 				n = LoadNeighbour(maps[m].folder, g, band, *ring, c, open, front, zoomIndex, k, &read, &listed);
 			}
 			else {
 				const Grid gc = MakeGrid(zoomIndex, res, open, altitude, halfPixel, gRotation);
 				Band bc = band;
 				bc.g = MakeGrid(zoomIndex, res, open, terrainAltitude, halfPixel, gRotation);
-				MakeRing(*ring, bc.g, open, ring45 ? ringX : 0, ring45 ? ringY : 0, layerScale, autoRing);
+				if (band3 && !FitsInBand(c, open, bc.limit)) { MakeBandRing(*ring, bc.g, open, bc.limit, layerScale); }
+				else { MakeRing(*ring, bc.g, open, ring45 ? ringX : 0, ring45 ? ringY : 0, layerScale, autoRing); }
 				n = LoadNeighbour(maps[m].folder, gc, bc, *ring, c, open, front, zoomIndex, k, &read, &listed);
 			}
 			(front ? mapFront : mapBack) += n;
@@ -1842,13 +2326,32 @@ void OpenInternal(const Map* maps, int32_t mapCount, const City& open, const Cit
 			mapListed += listed;
 			if (gVerbose) {
 				char tiles[64] = "";
-				if (ring45) { wsprintfA(tiles, " (%d of its %d tiles read)", read, listed); }
+				if (ring45 || band3) { wsprintfA(tiles, " (%d of its %d tiles read)", read, listed); }
 				Log("  zoom %d%s: neighbor (%d, %d), size %d, %s the city: %d texture(s)%s%s.", maps[m].zoom, rotationText, c.x, c.z, c.size, front ? "in front of" : "behind", n,
 					res != maps[m].resolution ? (res < maps[m].resolution ? ", low resolution" : ", other resolution") : "", tiles);
 			}
 		}
-		const char* why = gRotationLoading ? " (view turned)" : (reload ? " (reloaded for the new camera limits)" : "");
-		if (ring45) {
+		if (gCoresLent) { Tiles::LendCoresEnd(); }  // 1.1.0
+		// drawing order (back to front) as before 1.1.0: by neighbour, the order of each neighbour's pieces kept (the
+		// pieces are many since 1.1.0: placed by counting, not by insertion)
+		if (gQuadCount - quadStart > 1) {
+			Quad* sorted = static_cast<Quad*>(MemAlloc(sizeof(Quad) * static_cast<size_t>(gQuadCount - quadStart)));
+			if (sorted) {
+				int32_t at = 0;
+				for (int32_t target = 0; target < 16; ++target) {
+					for (int32_t i = quadStart; i < gQuadCount; ++i) { if (gQuads[i].target == target) { sorted[at++] = gQuads[i]; } }
+				}
+				if (at == gQuadCount - quadStart) { memcpy(gQuads + quadStart, sorted, sizeof(Quad) * static_cast<size_t>(at)); }
+				MemFree(sorted);
+			}
+		}
+		gLoadedZooms |= 1u << zoomIndex;
+		const char* why = gReloadWhy[0] ? gReloadWhy : (gRotationLoading ? " (view turned)" : (reload ? " (reloaded for the new camera limits)" : ""));
+		if (band3) {
+			Log("Neighbors at zoom %d%s%s: %d texture(s) behind, %d in front (map at %d %%), kept up to %d m beyond the city: %d of %d layer tiles read.",
+				maps[m].zoom, rotationText, why, mapBack, mapFront, maps[m].resolution, static_cast<int32_t>(band.limit), mapRead, mapListed);
+		}
+		else if (ring45) {
 			Log("Neighbors at zoom %d%s%s: %d texture(s) behind, %d in front (map at %d %%), %s: %d of %d layer tiles read.",
 				maps[m].zoom, rotationText, why, mapBack, mapFront, maps[m].resolution, ringText, mapRead, mapListed);
 		}
@@ -1857,6 +2360,37 @@ void OpenInternal(const Map* maps, int32_t mapCount, const City& open, const Cit
 				ringText[0] ? ringText : "whole neighbors (NeighborTilesZoom45=0)");
 		}
 		else { Log("Neighbors at zoom %d%s%s: %d texture(s) behind, %d in front (map at %d %%).", maps[m].zoom, rotationText, why, mapBack, mapFront, maps[m].resolution); }
+		if (gMemSkipped) {
+			Log("Neighbors at zoom %d%s: memory short (%u MB of address space left, floor %d MB): %d neighbor(s) left out or cut.", maps[m].zoom, rotationText,
+				FreeAddressMB(), gMemFloorMB, gMemSkipped);
+		}
+		if (gPieces.cells > 0) {	// 1.1.0: the pieces, their format, the memory and the time
+			int64_t freq = 0;
+			QueryPerformanceFrequency(&freq);
+			const int32_t ms = freq > 0 ? static_cast<int32_t>(static_cast<double>(gPieces.ticks) * 1000.0 / static_cast<double>(freq)) : 0;
+			const uint32_t freeAfterKB = FreeAddressKB();
+			char format[96];
+			if (gPieces.dxt1 + gPieces.dxt5 == 0) { StrCopy(format, sizeof(format), "32-bit"); }
+			else if (gPieces.dxt5 == 0) { StrCopy(format, sizeof(format), "DXT1"); }
+			else if (gPieces.dxt1 == 0) { StrCopy(format, sizeof(format), "DXT5 (smoothed pictures)"); }
+			else { wsprintfA(format, "%d DXT1, %d DXT5 (smoothed pictures)", gPieces.dxt1, gPieces.dxt5); }
+			char threads[40] = "";
+			if (gPieces.dxt1 + gPieces.dxt5 > 0) {
+				wsprintfA(threads, ", compressed in %d ms on %d thread(s)%s", ms, gCompressThreads, gCoresLent ? " (cores lent)" : "");
+			}
+			Log("  zoom %d%s: %d cell(s) of 512 px, %d with empty parts: %d piece(s) of 512 px, %d of 256, %d of 128 (%d empty block(s) of 128 px left out); %s, %u KB (32-bit whole cells: %u KB)%s; masks for the mouse %u KB; address space %u MB -> %u MB.",
+				maps[m].zoom, rotationText, gPieces.cells, gPieces.partial, gPieces.pieces[0], gPieces.pieces[1], gPieces.pieces[2], gPieces.emptyBlocks, format,
+				gPieces.dataBytes >> 10, static_cast<uint32_t>(gPieces.cells) * 1024u, threads, gPieces.maskBytes >> 10, freeBeforeKB >> 10, freeAfterKB >> 10);
+			if (gPieces.fadedTexels > 0) { Log("  zoom %d%s: %d half-transparent texel(s) (alpha 1 to 127) made transparent by DXT1.", maps[m].zoom, rotationText, gPieces.fadedTexels); }
+			if (zoomIndex >= 0 && zoomIndex < 6) {
+				Measure& mz = gMeasure[zoomIndex];
+				mz.active = true;
+				mz.zoom = zoomIndex;
+				mz.textures = 0;
+				mz.texturesKB = 0;
+				mz.dataKB = gPieces.dataBytes >> 10;
+			}
+		}
 		backTiles += mapBack;
 		frontTiles += mapFront;
 	}
@@ -1927,6 +2461,7 @@ namespace {
 void ReloadZoom4Ring()
 {
 	if (!gSaved.ok || !gCamCity || gTiles45 >= 0 || !gRenderer) { return; }
+	if (gShownOnly && !((gLoadedZooms >> 3) & 1)) { return; }  // 1.1.0: loaded with the new limits when the view comes to it
 	bool has4 = false;
 	for (int32_t i = 0; i < gSaved.mapCount; ++i) { has4 |= gSaved.maps[i].zoom == 4; }
 	if (!has4) { return; }
@@ -1944,7 +2479,10 @@ bool RotationChanged()
 	if (!gInstalled || !gSaved.ok || !gCamCity || !gRenderer || gOff || gThumbnailDepth > 0) { return false; }
 	const uint8_t* camera = *reinterpret_cast<uint8_t* const*>(static_cast<uint8_t*>(gRenderer) + kRendererCameraControl);
 	const int32_t view = camera ? *reinterpret_cast<const int32_t*>(camera + 0x10C) : -1;
-	return (view != gRotation && RotationHeld(view)) || gPendingZooms != 0;
+	if ((view != gRotation && RotationHeld(view)) || gPendingZooms != 0) { return true; }
+	// 1.1.0: only the zoom on screen in memory: the view changed zoom
+	const int32_t shown = gShownOnly && camera ? ShownZoom(*reinterpret_cast<const int32_t*>(camera + 0x108)) : -1;
+	return shown >= 0 && shown < 6 && !((gLoadedZooms >> shown) & 1) && HasMap(shown);
 }
 
 // One step: the view turned -> the previous rotation's pictures freed and the zoom on screen loaded; then, at each call,
@@ -1970,6 +2508,21 @@ void FollowRotation()
 		gRotationMs = 0;
 		gRotationTiles = 0;
 	}
+	// 1.1.0: only the zoom on screen in memory: that one, and the others freed
+	char freed[24] = "";
+	if (gShownOnly) {
+		gPendingZooms = (shown >= 0 && shown < 6 && !((gLoadedZooms >> shown) & 1) && HasMap(shown)) ? (1u << shown) : 0u;
+		if (gPendingZooms) {
+			for (int32_t z = 0; z < 6; ++z) {
+				if (z == shown || !((gLoadedZooms >> z) & 1)) { continue; }
+				FreeQuadsOfZoom(z);
+				char d[4];
+				wsprintfA(d, freed[0] ? "+%d" : "%d", z + 1);
+				StrAppend(freed, sizeof(freed), d);
+			}
+		}
+	}
+	if (gShownOnly && !turned && !gReloadWhy[0] && gPendingZooms) { StrCopy(gReloadWhy, sizeof(gReloadWhy), " (view zoomed)"); }
 	int32_t zoom = (shown >= 0 && shown < 6 && ((gPendingZooms >> shown) & 1)) ? shown : -1;
 	for (int32_t z = 0; z < 6 && zoom < 0; ++z) { if ((gPendingZooms >> z) & 1) { zoom = z; } }
 	if (zoom < 0) { gPendingZooms = 0; return; }
@@ -1994,8 +2547,14 @@ void FollowRotation()
 		Log("Neighbors: view turned from rotation %d to rotation %d: zoom %d%s loaded in %u ms (%d tile(s))%s%s.", gRotationFrom + 1, gRotation + 1, zoom + 1,
 			zoom == shown ? " (on screen)" : "", ms, gQuadCount - before, next[0] ? ", then zoom(s) " : "", next);
 	}
-	else { Log("Neighbors: rotation %d, zoom %d%s loaded in %u ms (%d tile(s)).", gRotation + 1, zoom + 1, zoom == shown ? " (on screen)" : "", ms, gQuadCount - before); }
-	if (gPendingZooms == 0) {
+	else if (gShownOnly) {
+		Log("Neighbors: zoom %d%s loaded in %u ms (%d tile(s))%s%s%s.", zoom + 1, gReloadWhy, ms, gQuadCount - before,
+			freed[0] ? "; zoom(s) " : "", freed, freed[0] ? " freed (only the zoom on screen kept in memory)" : "");
+	}
+	else { Log("Neighbors: rotation %d, zoom %d%s%s loaded in %u ms (%d tile(s)).", gRotation + 1, zoom + 1, zoom == shown ? " (on screen)" : "", gReloadWhy, ms, gQuadCount - before); }
+	if (gShownOnly) { gReloadWhy[0] = 0; }
+	else if (gPendingZooms == 0) { gReloadWhy[0] = 0; }
+	if (gPendingZooms == 0 && !gShownOnly) {
 		Log("Neighbors: rotation %d: every zoom loaded (%d tile(s), %u ms of loading, %u ms since the view turned).", gRotation + 1, gRotationTiles, gRotationMs,
 			GetTickCount() - gRotationStart);
 	}
@@ -2014,8 +2573,12 @@ void OnCityClosing()
 		}
 	}
 	if (gCursorView) { ShowCursorText(gCursorView, -1); }
-	if (gQuadCount > 0) { Log("Neighbors: %d tile(s) and %d texture(s) freed.", gQuadCount, gTexturesCreated); }
-	for (int32_t z = 3; z <= 5; ++z) {	// 0.9.15: how far the camera went (in screen widths of that zoom)
+	if (gQuadCount > 0) {	// 1.1.0: the textures held now (reloads delete theirs on the way), and how many were made in all
+		int32_t held = 0;
+		for (int32_t i = 0; i < gQuadCount; ++i) { if (gQuads[i].texture) { ++held; } }
+		Log("Neighbors: %d tile(s) and %d texture(s) freed (%d texture(s) made while the city was open).", gQuadCount, held, gTexturesCreated);
+	}
+	for (int32_t z = 2; z <= 5; ++z) {	// 0.9.15: how far the camera went (in screen widths of that zoom; 1.1.0: zoom 3 too)
 		const CamStats& st = gCamStats[z];
 		if (st.moves == 0) { continue; }
 		const int32_t w = ScreenWidth() > 0 ? ScreenWidth() : 1;
@@ -2028,6 +2591,7 @@ void OnCityClosing()
 	gCamCity = false;
 	gSaved.ok = false;
 	gPendingZooms = 0;  // test19
+	gReloadWhy[0] = 0;
 	FreeQuads();
 	gTexturesCreated = gTextureFailures = 0;
 	gRenderer = nullptr;

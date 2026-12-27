@@ -71,4 +71,20 @@ bool IsActive();
 bool SetCameraLimitLive(int32_t zoomIndex, const int32_t limits[4], int32_t jumpSide);
 void ConfigureMouse(bool clickable, const float overlay[3], StringFactory makeString, ClickHandler onClick);
 
+// 1.1.0: zoom 3: only `tiles` city tiles (16 m) of the neighbours kept beyond the open city (cut sharp, unless `distance`
+// of OnCityOpened is shorter), and the camera held there so that the screen never shows past them; 0 = whole neighbours,
+// camera free at zoom 3. Before Install(), after SetCameraLimit().
+void SetZoom3Band(int32_t tiles);
+// 1.1.0: no more pictures loaded below floorMB of free address space (0 = no floor); shownZoomOnly: only the zoom on
+// screen kept in memory, the others loaded when the view changes zoom (else every zoom of the view rotation).
+void SetMemory(int32_t floorMB, bool shownZoomOnly);
+// 1.1.0: the haze view (pictures paler and bluish, to tell the city played from its neighbours): strength 0-100, and on/off.
+// Switching it loads the pictures again (through FollowRotation, i.e. while on). Returns true if a reload was started.
+void SetHazeStrength(int32_t strength);
+bool SetHaze(bool on);
+// 1.1.0: the neighbours' textures compressed (DXT1, or DXT5 for pictures the card smooths) if the driver takes them, or
+// 32-bit (NeighborTextures=full); either way the empty parts of the cells are left out. From the next pictures loaded.
+void SetTextures(bool dxt, bool allCores);
+bool HazeOn();
+
 }  // namespace Neighbours

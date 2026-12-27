@@ -1485,6 +1485,39 @@ bool FinalizePoll(int32_t* progressDone, int32_t* progressTotal)
 
 int32_t WorkerCount() { return gWorkers; }
 int32_t AllowedCores() { return gAllowedCores; }
+
+// 1.1.0: the computer's cores lent for a short work of the main thread (the neighbours' textures compressed), as
+// for the map assembly: the process mask widened, the game's own threads put back on its cores. Not when another lending
+// is running (its mask is used as it is).
+uintptr_t gShortLendMask = 0;  // the game's mask to put back (0: nothing lent here)
+int32_t LendCoresBegin(bool allowed)
+{
+	uintptr_t processMask = 0, systemMask = 0;
+	if (!GetProcessAffinityMask(GetCurrentProcess(), &processMask, &systemMask)) { return 1; }
+	uintptr_t mask = processMask;
+	CoreLock();
+	const bool busy = gLenders > 0;
+	CoreUnlock();
+	if (allowed && !busy && !gShortLendMask && systemMask && processMask != systemMask) {
+		LendBegin(processMask);
+		if (SetProcessAffinityMask(GetCurrentProcess(), systemMask)) { gShortLendMask = processMask; mask = systemMask; PinGameThreads(false); }
+		else { LendEnd(); }
+	}
+	int32_t n = 0;
+	for (uintptr_t m = mask; m; m &= m - 1) { ++n; }
+	return n < 1 ? 1 : n;
+}
+void LendCoresKeep() { if (gShortLendMask) { PinGameThreads(false); } }
+void LendCoresEnd()
+{
+	if (!gShortLendMask) { return; }
+	SetProcessAffinityMask(GetCurrentProcess(), gShortLendMask);
+	gShortLendMask = 0;
+	LendEnd();
+}
+bool LendingCores() { return gShortLendMask != 0; }
+void AddOurThread(DWORD id) { OurThreadAdd(id); }
+void RemoveOurThread(DWORD id) { OurThreadRemove(id); }
 int32_t SystemCores() { return gSystemCores; }
 bool UsedAllCores() { return gUsedAllCores; }
 uint32_t StageMs(int32_t level) { return (level >= 0 && level <= kMaxLevels) ? gStageMs[level] : 0; }

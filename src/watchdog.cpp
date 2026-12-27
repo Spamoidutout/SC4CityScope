@@ -12,6 +12,7 @@ extern "C" {
 	__declspec(dllimport) DWORD WINAPI GetTickCount(void);
 	__declspec(dllimport) void WINAPI Sleep(DWORD);
 	__declspec(dllimport) BOOL WINAPI CloseHandle(HANDLE);
+	__declspec(dllimport) DWORD WINAPI GetModuleFileNameA(HMODULE, char*, DWORD);
 	extern uint8_t __ImageBase;
 }
 
@@ -149,6 +150,179 @@ void Report(DWORD stalledMs)
 		}
 	}
 }
+
+void WhereText(char* out, uintptr_t a) { Where(out, a); }  // 1.1.0: outside this namespace, Where is also the enum
+
+}  // namespace
+
+void DescribeMainThread(char* out, size_t cap)
+{
+	const DWORD id = gMainId;
+	HANDLE h = id ? OpenThread(0x0002 | 0x0008 | 0x0040, 0, id) : nullptr;
+	if (!h) { StrCopy(out, cap, "main thread not reachable"); return; }
+	alignas(16) static uint8_t context[0x2CC];
+	memset(context, 0, sizeof(context));
+	*reinterpret_cast<DWORD*>(context) = 0x10001;  // CONTEXT_i386 | CONTEXT_CONTROL
+	uintptr_t returns[24];
+	int32_t returnCount = 0;
+	uintptr_t eip = 0;
+	bool got = false;
+	if (SuspendThread(h) != static_cast<DWORD>(-1)) {
+		if (GetThreadContext(h, context)) {
+			got = true;
+			eip = *reinterpret_cast<DWORD*>(context + 0xB8);
+			const uintptr_t esp = *reinterpret_cast<DWORD*>(context + 0xC4);
+			MemInfo mi;
+			if (esp && VirtualQuery(reinterpret_cast<const void*>(esp), &mi, sizeof(mi)) == sizeof(mi) && mi.state == 0x1000) {
+				const uintptr_t end = reinterpret_cast<uintptr_t>(mi.base) + mi.size;
+				const uintptr_t stop = (end - esp > 64 * 1024) ? esp + 64 * 1024 : end;
+				for (uintptr_t p = esp & ~3u; p + 4 <= stop && returnCount < 24; p += 4) {
+					const uintptr_t v = *reinterpret_cast<const uint32_t*>(p);
+					MemInfo code;  // any module's code (the game, Windows, other plugins): a return address after a call
+					if (v < 0x10000 || VirtualQuery(reinterpret_cast<const void*>(v), &code, sizeof(code)) != sizeof(code) || code.state != 0x1000
+						|| !(code.protect & 0xF0) || v - reinterpret_cast<uintptr_t>(code.base) < 8) { continue; }
+					if (AfterCall(v)) { returns[returnCount++] = v; }
+				}
+			}
+		}
+		ResumeThread(h);
+	}
+	CloseHandle(h);
+	// "SimCity 4.exe" addresses as they are, other modules as "name+0x...": the game, Windows or another plugin
+	auto where = [](char* o, uintptr_t a) {
+		MemInfo mi;
+		if ((a >= DllBegin() && a < DllEnd()) || (a >= kGameTextBegin && a < kGameTextEnd)
+			|| VirtualQuery(reinterpret_cast<const void*>(a), &mi, sizeof(mi)) != sizeof(mi) || !mi.allocBase) { WhereText(o, a); return; }
+		char path[260];
+		const DWORD len = GetModuleFileNameA(static_cast<HMODULE>(mi.allocBase), path, sizeof(path));
+		if (len == 0 || len >= sizeof(path)) { WhereText(o, a); return; }
+		const char* name = path;
+		for (const char* p = path; *p; ++p) { if (*p == '\\' || *p == '/') { name = p + 1; } }
+		char shortName[40];
+		StrCopy(shortName, sizeof(shortName), name);
+		wsprintfA(o, "%s+0x%X", shortName, static_cast<unsigned>(a - reinterpret_cast<uintptr_t>(mi.allocBase)));
+	};
+	char at[64] = "?";
+	if (got) { where(at, eip); }
+	int32_t n = wsprintfA(out, "main thread (id %u) at %s; code addresses on its stack (most recent first):", static_cast<unsigned>(id), at);
+	for (int32_t i = 0; i < returnCount && n + 64 < static_cast<int32_t>(cap); ++i) { char a[64]; where(a, returns[i]); n += wsprintfA(out + n, " %s", a); }
+}
+
+namespace {
+
+// 1.1.0: the windows CityScope made, with what they are
+struct NotedWindow { const void* win; const char* what; };
+NotedWindow gNoted[32];
+LONG gNotedCount = 0;
+// CityScope's script roots (CityScope.dat, group 0x7C3A9E11): their IDs name them even if their pointers were reused
+struct RootId { uint32_t id; const char* what; };
+const RootId kRootIds[] = { { 0x7C3A0001, "change of city window" }, { 0x7C3A0002, "loading screen" },
+	{ 0x7C3A0004, "region menu" }, { 0x7C3A0005, "region button" } };
+
+bool Readable(uintptr_t a, size_t n)
+{
+	MemInfo mi;
+	if (a < 0x10000 || VirtualQuery(reinterpret_cast<const void*>(a), &mi, sizeof(mi)) != sizeof(mi) || mi.state != 0x1000) { return false; }
+	if ((mi.protect & 0x01) || (mi.protect & 0x100)) { return false; }  // no access, guard page
+	return a + n <= reinterpret_cast<uintptr_t>(mi.base) + mi.size;
+}
+bool Read32(uintptr_t a, uint32_t& v)
+{
+	if (!Readable(a, 4)) { return false; }
+	v = *reinterpret_cast<const uint32_t*>(a);
+	return true;
+}
+const char* NotedName(uintptr_t win)
+{
+	const LONG count = gNotedCount < 32 ? gNotedCount : 32;
+	for (LONG i = 0; i < count; ++i) { if (reinterpret_cast<uintptr_t>(gNoted[i].win) == win) { return gNoted[i].what; } }
+	return nullptr;
+}
+const char* RootName(uint32_t id)
+{
+	for (const RootId& r : kRootIds) { if (r.id == id) { return r.what; } }
+	return nullptr;
+}
+// one window: "0x... (table 0x..., ID 0x...[, CityScope's ...])"
+int32_t DescribeWindow(char* out, uintptr_t win)
+{
+	uint32_t table = 0, id = 0;
+	const bool t = Read32(win, table), i = Read32(win + 0x10, id);
+	int32_t n = wsprintfA(out, "0x%08X (table %s", static_cast<unsigned>(win), t ? "" : "unreadable");
+	if (t) { n += wsprintfA(out + n, "0x%06X", table); }
+	if (i) { n += wsprintfA(out + n, ", ID 0x%08X", id); }
+	const char* noted = NotedName(win);
+	const char* root = i ? RootName(id) : nullptr;
+	if (noted) { n += wsprintfA(out + n, ", CityScope's %s", noted); }
+	else if (root) { n += wsprintfA(out + n, ", the ID of CityScope's %s", root); }
+	n += wsprintfA(out + n, ")");
+	return n;
+}
+
+}  // namespace
+
+void NoteWindow(const void* win, const char* what)
+{
+	if (!win) { return; }
+	const LONG i = gNotedCount++;
+	gNoted[i & 31].win = win;
+	gNoted[i & 31].what = what;
+}
+
+void DescribeStuckWindow(char* out, size_t cap)
+{
+	out[0] = '\0';
+	const DWORD id = gMainId;
+	HANDLE h = id ? OpenThread(0x0002 | 0x0008 | 0x0040, 0, id) : nullptr;
+	if (!h) { return; }
+	alignas(16) static uint8_t context[0x2CC];
+	memset(context, 0, sizeof(context));
+	*reinterpret_cast<DWORD*>(context) = 0x10001;  // CONTEXT_i386 | CONTEXT_CONTROL
+	static char text[900];
+	text[0] = '\0';
+	bool found = false;
+	if (SuspendThread(h) != static_cast<DWORD>(-1)) {
+		if (GetThreadContext(h, context)) {
+			const uintptr_t esp = *reinterpret_cast<DWORD*>(context + 0xC4);
+			MemInfo mi;
+			if (esp && VirtualQuery(reinterpret_cast<const void*>(esp), &mi, sizeof(mi)) == sizeof(mi) && mi.state == 0x1000) {
+				const uintptr_t end = reinterpret_cast<uintptr_t>(mi.base) + mi.size;
+				const uintptr_t stop = (end - esp > 64 * 1024) ? esp + 64 * 1024 : end;
+				for (uintptr_t p = esp & ~3u; p + 8 <= stop && !found; p += 4) {
+					if (*reinterpret_cast<const uint32_t*>(p) != 0x0099DD9Eu) { continue; }
+					found = true;
+					const uintptr_t child = *reinterpret_cast<const uint32_t*>(p + 4);
+					int32_t n = wsprintfA(text, "the game is stuck removing the children of a window (exe 0x99DD6F): the child it cannot remove ");
+					n += DescribeWindow(text + n, child);
+					uint32_t manager = 0, deferring = 0;
+					if (Read32(child + 4, manager) && Read32(manager + 0x18C, deferring)) {
+						n += wsprintfA(text + n, ", window manager 0x%08X deferring removals: %d", static_cast<unsigned>(manager), static_cast<int>(deferring));
+					}
+					uint32_t parent = 0;
+					int32_t depth = 0;
+					if (Read32(child + 0x48, parent) && parent) {
+						n += wsprintfA(text + n, "; its parents:");
+						uintptr_t w = parent;
+						while (w && depth < 12 && n + 160 < static_cast<int32_t>(sizeof(text))) {
+							n += wsprintfA(text + n, depth ? " < " : " ");
+							n += DescribeWindow(text + n, w);
+							uint32_t up = 0;
+							if (!Read32(w + 0x48, up) || up == w) { break; }
+							w = up;
+							++depth;
+						}
+					}
+					else { n += wsprintfA(text + n, "; no parent"); }
+				}
+			}
+		}
+		ResumeThread(h);
+	}
+	CloseHandle(h);
+	if (found) { StrCopy(out, cap, text); }
+}
+
+namespace {
 
 volatile LONG gStop = 0;   // 0.9.27
 HANDLE gThread = nullptr;

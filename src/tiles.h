@@ -59,6 +59,15 @@ bool FinalizeStart(bool jpeg, int32_t quality, uint32_t backgroundRgb, bool allC
 bool FinalizePoll(int32_t* progressDone, int32_t* progressTotal);  // true once finished
 int32_t WorkerCount();
 int32_t AllowedCores();  // cores the game process may use
+// 1.1.0: the computer's cores lent for a short work of the main thread (allowed: AllCores=1), the game's own
+// threads kept on its cores; returns the cores usable. Keep: the game's threads made meanwhile put back. Our threads
+// made meanwhile are declared (AddOurThread) before they run.
+int32_t LendCoresBegin(bool allowed);
+void LendCoresKeep();
+void LendCoresEnd();
+bool LendingCores();
+void AddOurThread(DWORD id);
+void RemoveOurThread(DWORD id);
 int32_t SystemCores();
 bool UsedAllCores();
 uint32_t StageMs(int32_t level);

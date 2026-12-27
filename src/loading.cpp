@@ -2,6 +2,7 @@
 #include "loading.h"
 #include "sc4_ifaces.h"
 #include "fixedstring.h"
+#include "watchdog.h"  // 1.1.0: the windows made, named by the exit guard
 
 inline void* operator new(size_t, void* where) noexcept { return where; }
 
@@ -27,6 +28,7 @@ const int kSetFontStyle = 19;
 
 // cIGZWin
 const int kGetParentWin = 11, kChildAdd = 14, kChildRemove = 15, kPullToFront = 23, kGetChildFromID = 34;
+const int kChildDestroy = 17;  // 1.1.0: see menu.cpp (ChildRemove only moves the screen to another parent)
 const int kGetW = 41, kGetH = 42, kGetL = 43, kGetT = 44, kSetSize = 53, kMoveTo = 56;
 const int kGetFlag = 67, kSetFlag = 68, kShow = 69, kHide = 70;
 const int kAsIGZWin = 3, kSetCaption = 4, kSetTextColour = 10, kSetBackgroundOpaque = 16;
@@ -103,6 +105,8 @@ bool Show(cIGZFrameWork* fw, cISC4App* app)
 	if (!ok) { return false; }
 	gGen = gen;
 	gWin = Call<void*>(gen, kAsIGZWin);
+	Watchdog::NoteWindow(gWin, "loading screen");
+	Watchdog::NoteWindow(gGen, "loading screen (its WinGen)");
 	if (Call<bool>(gWin, kGetFlag, kWinFlagAcceptFocus)) { Call<bool>(gWin, kSetFlag, kWinFlagAcceptFocus, false); }
 	gW = gH = 0;
 	Keep(app);
@@ -142,7 +146,7 @@ void Hide()
 	if (!gWin) { return; }
 	Call<bool>(gWin, kHide);
 	void* p = Call<void*>(gWin, kGetParentWin);
-	if (p) { Call<bool>(p, kChildRemove, gWin); }
+	if (p) { Call<bool>(p, kChildDestroy, gWin); }  // 1.1.0: closed as the game closes its windows
 	Call<uint32_t>(gGen, 2);
 	gGen = gWin = nullptr;
 }

@@ -11,6 +11,15 @@ void Start();       // once, from the main thread
 void Beat();        // main thread, every OnIdle
 void Arm(bool on);  // watch only when on
 void Stop();        // 0.9.27: when the game quits: its thread ends (waited for 1 s at most)
+// 1.1.0 (exit guard): where the game's main thread is now ("Main thread at 0x...; code addresses on its stack: ..."),
+// without logging (the caller writes it)
+void DescribeMainThread(char* out, size_t cap);
+// 1.1.0: a window CityScope made (main thread), named if the game hangs on it at its exit (the latest 32 kept)
+void NoteWindow(const void* win, const char* what);
+// 1.1.0 (exit guard): when the game's loop over a window's children (exe 0x99DD6F) never ends, the child it
+// cannot remove (its pointer is the argument of the call that returns to 0x99DD9E), its table and ID, the window
+// manager's deferral, its parents up to the root, which of them CityScope made. "" when that loop is not on the stack.
+void DescribeStuckWindow(char* out, size_t cap);
 
 // Breadcrumbs (main thread): kind 'J' JumpTo, 'S' scroll limit; zoom index; three 2D points.
 void Trace(char kind, int32_t zoom, const float* a, const float* b, const float* c);
